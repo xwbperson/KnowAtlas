@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react'
 import { BookOpen, ChevronDown, ChevronRight, CircleHelp, Folder, GitFork, Plus, Search, X } from 'lucide-react'
 import { MathText } from './formula'
 import { descendants, directoryPath, nodePath, type Id, type Index, type Item, type Kind, type Node, type Parent, type Target } from './model'
@@ -85,8 +85,32 @@ export function Directory({ index, view, pick, toggle, context, move }: {
   </nav>
 }
 
-export function Inspector({ node, index, controller, addTag, selection }: { node?: Node; index: Index; controller: Controller
-  addTag(value: string, remove?: boolean): void; selection: Parent }) {
+function DescriptionEditor({ id, value, controller }: { id: Id; value: string; controller: Controller }) {
+  const field = useRef<HTMLTextAreaElement>(null)
+  const initial = useRef(value)
+  const composing = useRef(false)
+  function composition(active: boolean) {
+    composing.current = active
+    controller.compose('description', id, active)
+  }
+  useLayoutEffect(() => {
+    // External edits and undo may replace the text. During composition WebView owns
+    // the input range, including while an unrelated view or backup update renders.
+    const element = field.current
+    if (element && !composing.current && element.value !== value) element.value = value
+  }, [value])
+  return <textarea ref={field} id="node-description" className="input" autoFocus rows={6} defaultValue={initial.current}
+    placeholder="记录要点、例子或公式" onCompositionStart={() => composition(true)} onCompositionEnd={() => composition(false)}
+    onChange={event => {
+      if ((event.nativeEvent as InputEvent).isComposing && !composing.current) composition(true)
+      controller.updateDraft('description', id, event.currentTarget.value)
+    }}
+    onBlur={() => void controller.flushDrafts()} />
+}
+
+export function Inspector({ node, index, controller, selection }: {
+  node?: Node; index: Index; controller: Controller; selection: Parent
+}) {
   const [editing, setEditing] = useState(false)
   const [tag, setTag] = useState('')
   const [details, setDetails] = useState(false)
@@ -96,7 +120,8 @@ export function Inspector({ node, index, controller, addTag, selection }: { node
   useEffect(() => { if (nameEditing) nameInput.current?.select() }, [nameEditing])
   if (!node) return <div className="inspector-empty"><GitFork size={24} /><p>选中画布中的节点，即可查看和编辑属性。</p></div>
   const description = controller.getDraft('description', node.id, node.description)
-  const labels = [...index.labels.keys()].filter(label => !node.tags.includes(label)).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  const tags = controller.getTags(node)
+  const labels = [...index.labels.keys()].filter(label => !tags.includes(label)).sort((a, b) => a.localeCompare(b, 'zh-CN'))
   const finishName = () => {
     void controller.flushDrafts().then(result => { if (result) setNameEditing(false) })
   }
@@ -120,12 +145,7 @@ export function Inspector({ node, index, controller, addTag, selection }: { node
           else setEditing(true)
         }}>{editing ? '预览' : '编辑'}</button>
       </div>
-      {editing ? <textarea id="node-description" className="input" autoFocus rows={6} value={description}
-        placeholder="记录要点、例子或公式"
-        onChange={event => controller.updateDraft('description', node.id, event.target.value)}
-        onCompositionStart={() => controller.compose('description', node.id, true)}
-        onCompositionEnd={() => controller.compose('description', node.id, false)}
-        onBlur={() => void controller.flushDrafts()} />
+      {editing ? <DescriptionEditor key={node.id} id={node.id} value={description} controller={controller} />
         : <div id="description-preview" className={'description' + (description ? '' : ' empty-description')}>
           {description ? <MathText text={description} blocks /> : '还没有说明'}
         </div>}
@@ -133,15 +153,19 @@ export function Inspector({ node, index, controller, addTag, selection }: { node
     </div>
     <div className="field">
       <label htmlFor="node-tag">标签</label>
-      {!!node.tags.length && <div className="tags">
-        {node.tags.map(label => <span className="tag" key={label}>{label}<button className="icon" title={'移除标签 ' + label}
-          aria-label={'移除标签 ' + label} onClick={() => addTag(label, true)}><X /></button></span>)}
+      {!!tags.length && <div className="tags">
+        {tags.map(label => <span className="tag" key={label}>{label}<button className="icon" title={'移除标签 ' + label}
+          aria-label={'移除标签 ' + label} onClick={() => controller.updateTag(node, label, true)}><X /></button></span>)}
       </div>}
       <form className="form-row" onSubmit={event => {
         event.preventDefault()
-        if (tag.trim()) { addTag(tag); setTag('') }
+        if (tag.trim() && controller.updateTag(node, tag)) setTag('')
       }}>
-        <input id="node-tag" className="input" value={tag} onChange={event => setTag(event.target.value)} list="known-tags" placeholder="输入或选择标签" />
+        <input id="node-tag" className="input" value={tag} onChange={event => setTag(event.target.value)} list="known-tags" placeholder="输入或选择标签"
+          onCompositionStart={() => controller.compose('tags', node.id, true)} onCompositionEnd={() => controller.compose('tags', node.id, false)}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault()
+          }} />
         <datalist id="known-tags">{labels.map(label => <option key={label} value={label} />)}</datalist>
         <button className="icon border" type="submit" title="添加标签" aria-label="添加标签"><Plus /></button>
       </form>
@@ -156,8 +180,6 @@ export function Inspector({ node, index, controller, addTag, selection }: { node
   </div>
 }
 
-type Result = { target: Target; name: string; path: string; snippet: string }
-
 function matchedSnippet(text: string, query: string) {
   const offset = text.toLocaleLowerCase().indexOf(query)
   if (offset < 0) return ''
@@ -171,6 +193,9 @@ export function SearchPanel({ index, view, go }: { index: Index; view: View; go(
   const [tag, setTag] = useState('')
   const [scope, setScope] = useState('workspace')
   const [limit, setLimit] = useState(50)
+  const input = useRef<HTMLInputElement>(null)
+  const list = useRef<HTMLDivElement>(null)
+  const nextResult = useRef<'open' | number | null>(null)
   useEffect(() => {
     const timer = setTimeout(() => setCommitted(query.trim().toLocaleLowerCase()), 170)
     return () => clearTimeout(timer)
@@ -182,27 +207,55 @@ export function SearchPanel({ index, view, go }: { index: Index; view: View; go(
     const inFolder = scope === 'folder' && selectedFolder ? new Set([selectedFolder, ...descendants(index.directory, selectedFolder).map(item => item.id)]) : null
     const inTree = scope === 'tree' ? view.tree : null
     const canSee = (id: Id) => (!inFolder || inFolder.has(id)) && (scope !== 'tree' || inTree === id)
-    const results: Result[] = []
+    const results: Target[] = []
     if (!tag) {
       for (const item of index.items.values()) {
         if (!canSee(item.id) || !item.name.toLocaleLowerCase().includes(committed)) continue
-        results.push({ target: { type: item.kind, id: item.id }, name: item.name,
-          path: directoryPath(index, item.parentId).map(item => item.name).join(' / '), snippet: '' })
+        results.push({ type: item.kind, id: item.id })
       }
     }
     for (const node of index.nodes.values()) {
       if (!canSee(node.treeId) || (tag && !node.tags.includes(tag))) continue
       if (committed && ![node.name, node.description, ...node.tags].some(value => value.toLocaleLowerCase().includes(committed))) continue
-      const ancestors = nodePath(index, node.id).slice(0, -1)
-      const tree = index.items.get(node.treeId)
-      results.push({ target: { type: 'node', id: node.id }, name: node.name,
-        path: [...directoryPath(index, tree?.parentId ?? null).map(item => item.name), ...(ancestors.length ? ancestors.map(item => item.name) : [tree?.name])].join(' / '),
-        snippet: committed ? matchedSnippet(node.description, committed) || matchedSnippet(node.tags.join(' · '), committed) : node.tags.join(' · ') })
+      results.push({ type: 'node', id: node.id })
     }
     return results
   }, [index, selectedFolder, view.tree, scope, committed, tag])
+  const rows = useMemo(() => matches.slice(0, limit).map(target => {
+    if (target.type !== 'node') {
+      const item = index.items.get(target.id)!
+      return { target, name: item.name, path: directoryPath(index, item.parentId).map(item => item.name).join(' / '), snippet: '' }
+    }
+    const node = index.nodes.get(target.id)!
+    const tree = index.items.get(node.treeId)!
+    const folders = directoryPath(index, tree.parentId).map(item => item.name)
+    const branch = nodePath(index, node.id).slice(0, -1).map(node => node.name)
+    const tags = node.tags.join(' · ')
+    return { target, name: node.name, path: [...folders, ...(branch.length ? branch : [tree.name])].join(' / '),
+      snippet: committed ? matchedSnippet(node.description, committed) || matchedSnippet(tags, committed) : tags }
+  }), [index, matches, limit, committed])
+  function focusResult(row: number) {
+    list.current?.querySelectorAll<HTMLButtonElement>('.result')[row]?.focus()
+  }
+  useEffect(() => {
+    const action = nextResult.current
+    nextResult.current = null
+    if (action === 'open' && matches[0]) go(matches[0])
+    else if (typeof action === 'number') focusResult(action)
+  }, [matches, limit, go])
   return <div className="search-panel">
-    <label className="search-field"><Search size={18} /><input autoFocus value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索名称、说明或标签" aria-label="搜索关键词" />
+    <label className="search-field"><Search size={18} /><input ref={input} autoFocus value={query} onChange={event => setQuery(event.target.value)}
+      placeholder="搜索名称、说明或标签" aria-label="搜索关键词" onKeyDown={event => {
+        if (event.key !== 'Enter' && event.key !== 'ArrowDown') return
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return
+        event.preventDefault()
+        const keyword = query.trim().toLocaleLowerCase()
+        if (keyword !== committed) {
+          nextResult.current = event.key === 'Enter' ? 'open' : 0
+          setCommitted(keyword)
+        } else if (event.key === 'ArrowDown') focusResult(0)
+        else if (matches[0]) go(matches[0])
+      }} />
       {query && <button type="button" className="icon" onClick={() => setQuery('')} title="清除关键词" aria-label="清除关键词"><X /></button>}
     </label>
     <div className="form-row">
@@ -215,10 +268,18 @@ export function SearchPanel({ index, view, go }: { index: Index; view: View; go(
         {[...index.labels.keys()].sort((a, b) => a.localeCompare(b, 'zh-CN')).map(label => <option key={label}>{label}</option>)}
       </select></label>
     </div>
-    <div className="results-count" aria-live="polite">{committed || tag ? matches.length + ' 条结果' : '输入关键词或选择标签'}</div>
-    <div className="results-list">
-      {matches.slice(0, limit).map(({ target, name, path, snippet }) => <button key={target.type + target.id} type="button"
-        className="result" onClick={() => go(target)}>
+    <div className="search-summary"><span className="results-count" aria-live="polite">{committed || tag ? matches.length + ' 条结果' : '输入关键词或选择标签'}</span>
+      {!!matches.length && <small><kbd>↑</kbd><kbd>↓</kbd> 选择　<kbd>Enter</kbd> 打开</small>}</div>
+    <div className="results-list" ref={list}>
+      {rows.map(({ target, name, path, snippet }, row) => <button key={target.type + target.id} type="button"
+        className="result" onClick={() => go(target)} onKeyDown={event => {
+          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+          event.preventDefault()
+          const next = row + (event.key === 'ArrowDown' ? 1 : -1)
+          if (next < 0) input.current?.focus()
+          else if (next < Math.min(matches.length, limit)) focusResult(next)
+          else if (next < matches.length) { nextResult.current = next; setLimit(limit + 50) }
+        }}>
         <span className="result-kind">{target.type === 'folder' ? '文件夹' : target.type === 'tree' ? '知识树' : '节点'}</span>
         <span className="result-name">{target.type === 'folder' ? name : <MathText text={name} />}</span>
         <small>{path || '工作区根目录'}</small>

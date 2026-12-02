@@ -9,6 +9,16 @@ export const light = {
 }
 
 export type Theme = typeof light
+
+export function canvasFocusColor(background: string) {
+  const linear = [1, 3, 5].map(start => {
+    const channel = parseInt(background.slice(start, start + 2), 16) / 255
+    return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4
+  })
+  const luminance = .2126 * linear[0] + .7152 * linear[1] + .0722 * linear[2]
+  return luminance > .235 ? '#104227' : '#caf8d9'
+}
+
 export const dark: Theme = {
   ...light, name: '深色',
   canvas: { ...light.canvas, background: '#18221F', patternColor: '#344842' },

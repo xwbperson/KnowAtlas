@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { editDescription, indexContent, rename, type Content, type Id, type Index } from './model'
+import { editDescription, editTags, indexContent, nameOf, rename, type Content, type Id, type Index, type Node } from './model'
 import { api, cleanSession, cleanView, message, nextHistory, record, type History, type Session, type View } from './store'
+import { applyContentPatch, contentPatch, diffContent, type ContentPatch } from './changes'
 
 export interface Dialog {
   title: string
@@ -12,8 +13,12 @@ export interface Dialog {
   apply?(form: FormData): Promise<void> | void
 }
 export type CloseDialog = (result: 'confirm' | 'cancel' | 'third') => void
-type Draft = { id: Id; kind: 'name' | 'description'; value: string; stamp: number }
+type TextField = 'name' | 'description'
+type Draft = { id: Id; stamp: number } & (
+  { kind: TextField; value: string } | { kind: 'tags'; value: string[] }
+)
 type SaveState = { kind: 'saved' | 'pending' | 'saving' | 'failed'; error?: string }
+type RunOptions = { draft?: boolean; indicator?: boolean; whenBusy?: 'navigate' | 'close' }
 const blankHistory = (): History => ({ undo: [], redo: [] })
 type Snapshot = { current: Session | null; history: History }
 
@@ -23,11 +28,13 @@ export function useController() {
   const [dialog, setDialog] = useState<{ id: number; spec: Dialog; resolve: CloseDialog }>()
   const [busy, setBusy] = useState(false)
   const [save, setSave] = useState<SaveState>({ kind: 'saved' })
+  const [writingContent, setWritingContent] = useState(false)
   const [notice, note] = useState('')
   const [viewNotice, setViewNotice] = useState('')
   const [backupNotice, setBackupNotice] = useState('')
   const [draftVersion, redrawDrafts] = useState(0)
   const active = useRef(false)
+  const deferred = useRef<{ task: () => Promise<void> | void; options: RunOptions; token: string | undefined } | undefined>(undefined)
   const drafts = useRef(new Map<string, Draft>())
   const composing = useRef(new Set<string>())
   const version = useRef(0)
@@ -52,11 +59,12 @@ export function useController() {
     state.current = { current, history }
     draw(state.current)
   }
-  function install(incoming: Session | null) {
+  function install(incoming: Session | null, history = blankHistory()) {
     clearTimeout(draftTimer.current)
     clearTimeout(viewTimer.current)
     drafts.current.clear()
     composing.current.clear()
+    pendingSince.current = 0
     redrawDrafts(x => x + 1)
     viewVersion.current = 0
     savedViewVersion.current = 0
@@ -64,8 +72,9 @@ export function useController() {
     setSave({ kind: 'saved' })
     setViewNotice('')
     setBackupNotice('')
-    publish(incoming ? cleanSession(incoming) : null, blankHistory())
-    if (incoming?.warning) setViewNotice(incoming.warning)
+    const cleaned = incoming ? cleanSession(incoming) : null
+    publish(cleaned, history)
+    if (cleaned?.warning) setViewNotice(cleaned.warning)
   }
 
   function ask(spec: Dialog) {
@@ -87,7 +96,7 @@ export function useController() {
 
   async function flushView() {
     clearTimeout(viewTimer.current)
-    if (viewWrite.current) await viewWrite.current
+    while (viewWrite.current) await viewWrite.current
     const session = state.current.current
     const requested = viewVersion.current
     if (!session || savedViewVersion.current === requested) return
@@ -104,10 +113,13 @@ export function useController() {
     await writing
   }
 
-  async function persist(data: Content, history: History) {
+  async function persist(data: Content, patch: ContentPatch, history: History) {
     const session = state.current.current
     if (!session) throw new Error('请先打开工作区')
-    const revision = await api.save(session, data)
+    setWritingContent(true)
+    let revision: string
+    try { revision = await api.save(session, patch) }
+    finally { setWritingContent(false) }
     const latest = state.current.current
     if (!latest || latest.token !== session.token) return
     const updated = cleanView(latest.view, indexContent(data), indexContent(latest.content))
@@ -119,20 +131,26 @@ export function useController() {
     }
   }
 
-  async function command(operation: (data: Content, index: Index) => boolean) {
+  async function command(operation: (data: Content, index: Index) => boolean,
+    beforeCommit?: (patch: ContentPatch) => Promise<void>) {
     const session = state.current.current
     if (!session) throw new Error('请先打开工作区')
     const data = structuredClone(session.content)
     if (!operation(data, indexContent(data))) return false
-    await persist(data, record(state.current.history, session.content))
+    const change = diffContent(session.content, data)
+    if (!change.items.length && !change.nodes.length) return false
+    const patch = contentPatch(change, 'after')
+    await beforeCommit?.(patch)
+    await persist(data, patch, record(state.current.history, change))
     return true
   }
 
   async function undo(action: 'undo' | 'redo') {
     const { current, history } = state.current
-    const next = history[action].at(-1)
-    if (!current || !next) return
-    await persist(next, nextHistory(history, current.content, action))
+    const change = history[action].at(-1)
+    if (!current || !change) return
+    const patch = contentPatch(change, action === 'undo' ? 'before' : 'after')
+    await persist(applyContentPatch(current.content, patch), patch, nextHistory(history, action))
   }
 
   function schedule() {
@@ -146,16 +164,38 @@ export function useController() {
   }
 
   const keyFor = (kind: Draft['kind'], id: Id) => kind + ':' + id
-  function updateDraft(kind: Draft['kind'], id: Id, value: string) {
-    drafts.current.set(keyFor(kind, id), { id, kind, value, stamp: ++version.current })
+  function stageDraft(draft: Draft) {
+    drafts.current.set(keyFor(draft.kind, draft.id), draft)
     redrawDrafts(x => x + 1)
     lastError.current = ''
     if (!flushing.current) setSave({ kind: 'pending' })
+  }
+  function updateDraft(kind: TextField, id: Id, value: string) {
+    stageDraft({ id, kind, value, stamp: ++version.current })
     if (kind === 'description') schedule()
   }
-  function getDraft(kind: Draft['kind'], id: Id, value: string) {
+  function getDraft(kind: TextField, id: Id, value: string) {
     void draftVersion
-    return drafts.current.get(keyFor(kind, id))?.value ?? value
+    const draft = drafts.current.get(keyFor(kind, id))
+    return draft && draft.kind !== 'tags' ? draft.value : value
+  }
+  function getTags(node: Node) {
+    const draft = drafts.current.get(keyFor('tags', node.id))
+    return draft?.kind === 'tags' ? draft.value : node.tags
+  }
+  function updateTag(node: Node, input: string, remove = false): boolean {
+    if (active.current || composing.current.size) return false
+    let tag: string
+    try { tag = nameOf(input) }
+    catch (error) { notify(message(error)); return false }
+    const current = state.current.current?.content.nodes.find(row => row.id === node.id)
+    if (!current) return false
+    const tags = getTags(current)
+    if (tags.includes(tag) === !remove) return true
+    const value = remove ? tags.filter(label => label !== tag) : [...tags, tag]
+    stageDraft({ id: node.id, kind: 'tags', value, stamp: ++version.current })
+    if (!flushing.current) void flushDrafts()
+    return true
   }
   function discard(kind?: Draft['kind'], id?: Id) {
     if (kind && id) drafts.current.delete(keyFor(kind, id))
@@ -187,9 +227,11 @@ export function useController() {
         for (const [key, draft] of batch) {
           setSave({ kind: 'saving' })
           try {
-            await command((_data, index) => draft.kind === 'name'
-              ? rename(index, { type: 'node', id: draft.id }, draft.value)
-              : editDescription(index, draft.id, draft.value))
+            await command((_data, index) => {
+              if (draft.kind === 'tags') return editTags(index, draft.id, draft.value)
+              if (draft.kind === 'name') return rename(index, { type: 'node', id: draft.id }, draft.value)
+              return editDescription(index, draft.id, draft.value)
+            })
           } catch (error) {
             lastError.current = message(error)
             setSave({ kind: 'failed', error: lastError.current })
@@ -210,7 +252,9 @@ export function useController() {
     try { return await job } finally {
       if (flushing.current === job) {
         flushing.current = undefined
-        if ([...drafts.current.values()].some(draft => draft.kind === 'description')) schedule()
+        const pendingTag = [...drafts.current].some(([key, draft]) => draft.kind === 'tags' && !composing.current.has(key))
+        if (pendingTag && !active.current && !lastError.current) void flushDrafts()
+        else if ([...drafts.current.values()].some(draft => draft.kind === 'description')) schedule()
       }
     }
   }
@@ -230,18 +274,29 @@ export function useController() {
     return true
   }
 
-  async function run(task: () => Promise<void> | void, options: { draft?: boolean; indicator?: boolean } = {}) {
-    if (active.current) return
+  async function run(task: () => Promise<void> | void, options: RunOptions = {}) {
+    if (active.current) {
+      if (options.whenBusy && (options.whenBusy === 'close' || deferred.current?.options.whenBusy !== 'close')) {
+        deferred.current = { task, options, token: state.current.current?.token }
+      }
+      return
+    }
     active.current = true
     if (options.indicator) setBusy(true)
+    let completed = false
     try {
       if (options.draft !== false && !(await protectDraft())) return
       await task()
+      completed = true
     } catch (error) { notify(message(error)) }
     finally {
       active.current = false
       if (options.indicator) setBusy(false)
-      if ([...drafts.current.values()].some(draft => draft.kind === 'description')) schedule()
+      const pending = deferred.current
+      deferred.current = undefined
+      if (completed && pending && (pending.options.whenBusy === 'close' || pending.token === state.current.current?.token)) {
+        void run(pending.task, pending.options)
+      } else if ([...drafts.current.values()].some(draft => draft.kind === 'description')) schedule()
     }
   }
 
@@ -270,8 +325,9 @@ export function useController() {
     return () => { ready = false; clearTimeout(first); clearInterval(cycle) }
   }, [screen.current?.token])
 
-  return { screen, state, busy, dialog, save, notice, viewNotice, backupNotice, notify, ask, install, view, flushView,
-    command, undo, protectDraft, run, settings, updateDraft, getDraft, discard, compose, flushDrafts }
+  const saveState: SaveState = writingContent ? { kind: 'saving' } : save
+  return { screen, state, busy, dialog, save: saveState, notice, viewNotice, backupNotice, notify, ask, install, view, flushView,
+    command, undo, protectDraft, run, settings, updateDraft, getDraft, getTags, updateTag, discard, compose, flushDrafts }
 }
 
 export type Controller = ReturnType<typeof useController>

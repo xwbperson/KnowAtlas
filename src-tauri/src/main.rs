@@ -23,13 +23,33 @@ async fn blocking<T: Send + 'static>(job: impl FnOnce() -> Result<T> + Send + 's
 }
 
 #[tauri::command]
-async fn pick(kind: String, suggested: Option<String>) -> Reply<Option<PathBuf>> {
+async fn pick(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    kind: String,
+    suggested: Option<String>,
+) -> Reply<Option<PathBuf>> {
     blocking(move || {
-        let dialog = rfd::FileDialog::new();
+        use tauri::Manager;
+        let state = app.state::<App>();
+        let root = state
+            .0
+            .lock()
+            .map_err(|_| err("工作区服务已停止"))?
+            .as_ref()
+            .map(|workspace| workspace.root.clone());
+        let mut dialog = rfd::FileDialog::new().set_parent(&window);
+        if let Some(root) = root {
+            dialog = dialog.set_directory(root);
+        }
         let path = match kind.as_str() {
-            "directory" => dialog.pick_folder(),
-            "import" => dialog.add_filter("KnowAtlas JSON", &["json"]).pick_file(),
+            "directory" => dialog.set_title("选择 KnowAtlas 目录").pick_folder(),
+            "import" => dialog
+                .set_title("导入 KnowAtlas JSON")
+                .add_filter("KnowAtlas JSON", &["json"])
+                .pick_file(),
             "export" => dialog
+                .set_title("导出 KnowAtlas JSON")
                 .add_filter("KnowAtlas JSON", &["json"])
                 .set_file_name(suggested.unwrap_or_else(|| "KnowAtlas.json".into()))
                 .save_file(),
@@ -47,6 +67,7 @@ async fn session(
     path: Option<PathBuf>,
     name: Option<String>,
     source: Option<PathBuf>,
+    patch: Option<content::ContentPatch>,
 ) -> Reply<Option<workspace::Session>> {
     use tauri::Manager;
     blocking(move || {
@@ -66,7 +87,13 @@ async fn session(
         }
         let mut workspace = match action.as_str() {
             "open" => Workspace::open(path)?,
-            "create" => Workspace::create(path, &name.ok_or_else(|| err("请输入名称"))?)?,
+            "create" => {
+                let name = name.ok_or_else(|| err("请输入名称"))?;
+                match patch {
+                    Some(patch) => Workspace::create_imported(path, &name, patch)?,
+                    None => Workspace::create(path, &name)?,
+                }
+            }
             "standalone" => {
                 Workspace::standalone(path, source.ok_or_else(|| err("请选择备份目录"))?)?
             }
@@ -101,10 +128,13 @@ async fn with_workspace<T: Send + 'static>(
 async fn save_content(
     app: tauri::AppHandle,
     token: String,
-    data: content::Content,
+    patch: content::ContentPatch,
     revision: String,
 ) -> Reply<String> {
-    with_workspace(app, token, move |workspace| workspace.save(data, &revision)).await
+    with_workspace(app, token, move |workspace| {
+        workspace.save(patch, &revision)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -155,8 +185,17 @@ async fn read_exchange(path: PathBuf) -> Reply<String> {
 }
 
 #[tauri::command]
-async fn write_exchange(path: PathBuf, data: String, overwrite: bool) -> Reply<()> {
-    blocking(move || workspace::atomic_file(&path, data.as_bytes(), overwrite)).await
+async fn write_exchange(
+    app: tauri::AppHandle,
+    token: String,
+    path: PathBuf,
+    data: String,
+    overwrite: bool,
+) -> Reply<()> {
+    with_workspace(app, token, move |workspace| {
+        workspace.export(&path, data.as_bytes(), overwrite)
+    })
+    .await
 }
 
 fn main() {

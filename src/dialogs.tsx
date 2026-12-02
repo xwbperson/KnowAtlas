@@ -1,10 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowDownToLine, ArrowUpRight, FolderOpen, GitFork, Plus, X } from 'lucide-react'
 import { Canvas } from './Canvas'
 import type { CloseDialog, Dialog } from './controller'
 import type { Exchange, ImportRoot } from './exchange'
-import { validateTheme } from './exchange'
-import { indexContent, type Content, type Direction } from './model'
+import { importTotals, validateTheme } from './exchange'
+import { hasNameLineBreak, indexContent, type Content, type Direction } from './model'
 import { layoutNames, message, type Backup, type Settings } from './store'
 import { dark, fields, groups, light, type Theme } from './theme'
 
@@ -51,9 +51,15 @@ export function PopupMenu({ entries, x, y, close }: { entries: MenuEntry[]; x: n
   useLayoutEffect(() => {
     const element = menu.current
     if (!element) return
+    const origin = document.activeElement
     setPosition({ left: Math.min(Math.max(6, x), innerWidth - element.offsetWidth - 6),
       top: Math.min(Math.max(6, y), innerHeight - element.offsetHeight - 6) })
     element.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
+    return () => {
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body && origin instanceof HTMLElement && origin.isConnected) origin.focus({ preventScroll: true })
+      })
+    }
   }, [x, y])
   useEffect(() => {
     function dismiss(event: PointerEvent) { if (!menu.current?.contains(event.target as Node)) close() }
@@ -110,33 +116,44 @@ export function Startup({ open, create, restore, importWorkspace, busy }: {
 
 export function NameInput({ value = '', id = 'name', label = '名称', help }: { value?: string; id?: string; label?: string; help?: string }) {
   const input = useRef<HTMLInputElement>(null)
+  const [pasteError, setPasteError] = useState(false)
   useEffect(() => { input.current?.select() }, [])
   return <div className="field">
     <label htmlFor={id}>{label}</label>
     <input ref={input} id={id} name="name" className="input" autoFocus required defaultValue={value} autoComplete="off"
+      onPaste={event => {
+        if (hasNameLineBreak(event.clipboardData.getData('text/plain'))) { event.preventDefault(); setPasteError(true) }
+      }}
+      onInput={() => setPasteError(false)}
       onKeyDown={event => { if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault() }} />
+    {pasteError && <small className="inline-error" role="status">请粘贴单行名称。</small>}
     {help && <small>{help}</small>}
   </div>
 }
 
 export function ImportPanel({ exchange, roots, target, existingTags }: { exchange: Exchange; roots: ImportRoot[]; target: string; existingTags: Set<string> }) {
-  const [skipped, setSkipped] = useState<number[]>([])
+  const [skipped, setSkipped] = useState(new Set<number>())
   const collisions = roots.map((root, index) => ({ ...root, index })).filter(root => root.conflict)
+  const totals = useMemo(() => skipped.size ? importTotals(roots, skipped)
+    : { retained: exchange.count, excluded: 0, tags: exchange.tags }, [exchange, roots, skipped])
   return <div className="import-panel">
     <p><strong>{target}</strong></p>
-    <p>{exchange.count} 个内容实体 · {exchange.tags.filter(tag => !existingTags.has(tag)).length} 个新增标签</p>
+    <p aria-live="polite">{totals.retained} 个内容实体 · {totals.tags.filter(tag => !existingTags.has(tag)).length} 个新增标签</p>
     {!!exchange.unknown.length && <div className="soft-warning"><strong>确认后将忽略 {exchange.unknown.length} 个未知字段</strong>
       <ul>{exchange.unknown.map(path => <li key={path}>{path}</li>)}</ul></div>}
     {!!collisions.length && <fieldset><legend>同名冲突</legend>
       {collisions.map(({ name, index }) => <div key={index} className="conflict-row">
         <label htmlFor={'import-' + index}>{name}</label>
-        <input className="input" id={'import-' + index} name={'rename-' + index} disabled={skipped.includes(index)} required
+        <input className="input" id={'import-' + index} name={'rename-' + index} disabled={skipped.has(index)} required
           placeholder="输入新名称" />
         <label><input type="checkbox" name={'skip-' + index} onChange={event => {
-          setSkipped(event.target.checked ? [...skipped, index] : skipped.filter(row => row !== index))
+          const next = new Set(skipped)
+          if (event.target.checked) next.add(index)
+          else next.delete(index)
+          setSkipped(next)
         }} /> 跳过</label>
       </div>)}
-      {!!skipped.length && <small>已跳过 {skipped.length} 个根条目及其后代</small>}
+      {!!skipped.size && <small>将跳过 {skipped.size} 个根条目，共 {totals.excluded} 个内容实体</small>}
     </fieldset>}
   </div>
 }

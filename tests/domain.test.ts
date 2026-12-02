@@ -4,8 +4,9 @@ import { test } from 'node:test'
 import { exportExchange, importContent, parseExchange, prepareImport, strictJson, validateTheme } from '../src/exchange'
 import { layout, visibleNodes } from '../src/layout'
 import { addItem, addNode, copyInto, indexContent, move, nameOf, remove, rename, type Content } from '../src/model'
-import { branchCollapse, cleanView, defaultView, nextHistory, record } from '../src/store'
+import { branchCollapse, cleanView, defaultView, nextHistory, record, type History } from '../src/store'
 import { light } from '../src/theme'
+import { applyContentPatch, contentPatch, diffContent } from '../src/changes'
 
 const empty = (): Content => ({ items: [], nodes: [] })
 const wrapped = (kind: string, payload: unknown) => JSON.stringify({ format: 'KnowAtlas', formatVersion: 1, kind, payload })
@@ -109,22 +110,49 @@ test('import preserves ordering and formula source while skipping only declared 
 
 test('fifteen successful logical commands fit in the two history stacks', () => {
   let data = empty()
-  let history: { undo: Content[]; redo: Content[] } = { undo: [], redo: [] }
+  let history: History = { undo: [], redo: [] }
   for (let i = 0; i < 20; i++) {
     const next = structuredClone(data)
     addItem(next, indexContent(next), 'folder', null, String(i))
-    history = record(history, data)
+    history = record(history, diffContent(data, next))
     data = next
   }
   assert.equal(history.undo.length, 15)
   for (let i = 0; i < 15; i++) {
-    const previous = history.undo.at(-1)!
-    history = nextHistory(history, data, 'undo')
-    data = previous
+    const change = history.undo.at(-1)!
+    assert.equal(change.items.length, 1)
+    data = applyContentPatch(data, contentPatch(change, 'before'))
+    history = nextHistory(history, 'undo')
   }
   assert.equal(data.items.length, 5)
   assert.equal(history.redo.length, 15)
-  assert.equal(record(history, data).redo.length, 0)
+  for (let i = 0; i < 15; i++) {
+    data = applyContentPatch(data, contentPatch(history.redo.at(-1)!, 'after'))
+    history = nextHistory(history, 'redo')
+  }
+  assert.equal(data.items.length, 20)
+  assert.equal(history.redo.length, 0)
+})
+
+test('history retains only changed rows and restores all branch fields in both directions', () => {
+  const before = empty()
+  const index = indexContent(before)
+  const tree = addItem(before, index, 'tree', null, '资料')
+  const parent = addNode(before, index, tree.rootId!, '分支')
+  const child = addNode(before, index, parent.id, '细节')
+  child.description = '示例 $$x^2$$'
+  child.tags = ['基础']
+  for (let i = 0; i < 30; i++) addNode(before, index, tree.rootId!, '无关 ' + i)
+
+  const after = structuredClone(before)
+  remove(after, indexContent(after), { type: 'node', id: parent.id })
+  const change = diffContent(before, after)
+  assert.deepEqual(change.items, [])
+  assert.deepEqual(change.nodes.map(row => row.before?.id), [parent.id, child.id])
+  assert.deepEqual(applyContentPatch(before, contentPatch(change, 'after')), after)
+  const restored = indexContent(applyContentPatch(after, contentPatch(change, 'before')))
+  assert.deepEqual(restored.nodes.get(child.id), child)
+  assert.deepEqual(restored.children.get(tree.rootId!)?.map(node => node.id), index.children.get(tree.rootId!)?.map(node => node.id))
 })
 
 test('folding keeps nested state and extreme measured boxes do not overlap in four layouts', () => {
@@ -152,6 +180,9 @@ test('folding keeps nested state and extreme measured boxes do not overlap in fo
   }
   const view = { selected: index.children.get(branch.id)![0].id, collapsed: [item.rootId!], viewport: null, layout: 'right' as const }
   const sanitized = cleanView({ ...defaultView, tree: item.id, trees: { [item.id]: view } }, index)
+  assert.equal(cleanView({}, index).showMinimap, false)
+  assert.equal(cleanView({ showMinimap: 'false' }, index).showMinimap, false)
+  assert.equal(cleanView({ showMinimap: true }, index).showMinimap, true)
   assert.equal(sanitized.trees[item.id].selected, item.rootId)
   assert(branchCollapse(index, item.rootId!, view, true).includes(branch.id))
   assert.equal(visibleNodes(index, item.rootId!, view.collapsed).length, 1)

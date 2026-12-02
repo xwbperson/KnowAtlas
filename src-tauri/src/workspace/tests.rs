@@ -8,10 +8,10 @@ fn edit(workspace: &mut Workspace, name: &str) {
     let item = Uuid::new_v4();
     let root = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
-    let revision = workspace.session().unwrap().revision;
+    let before = workspace.session().unwrap();
     workspace
         .save(
-            content::Content {
+            content::ContentPatch {
                 items: vec![content::Item {
                     id: item,
                     parent_id: None,
@@ -33,8 +33,10 @@ fn edit(workspace: &mut Workspace, name: &str) {
                     created_at: now.clone(),
                     updated_at: now,
                 }],
+                remove_items: before.content.items.into_iter().map(|row| row.id).collect(),
+                remove_nodes: before.content.nodes.into_iter().map(|row| row.id).collect(),
             },
-            &revision,
+            &before.revision,
         )
         .unwrap();
     workspace
@@ -140,8 +142,17 @@ fn recovery_worker() {
         (root, _lock, Some(old))
     };
     let (stage_id, stage) = prepare_stage(&root).unwrap();
-    copy_managed(&source, &stage).unwrap();
-    write_json(&stage.join(MANIFEST), &manifest).unwrap();
+    if cut == "preparing-copy-pending" {
+        recovery_copy(
+            &stage,
+            &source.join(DATABASE),
+            &stage.join(DATABASE),
+            || signal_and_wait("preparing-copy-pending"),
+        )
+        .unwrap();
+    }
+    copy_managed(&stage, &source, &stage).unwrap();
+    recovery_json(&stage, &stage.join(MANIFEST), &manifest).unwrap();
     publish_steps(&root, stage_id, manifest, old, signal_and_wait).unwrap();
 }
 
@@ -149,7 +160,9 @@ fn recovery_worker() {
 fn process_exit_at_each_restore_boundary() {
     for mode in ["inplace", "standalone"] {
         for point in [
+            "preparing-copy-pending",
             "before-prepared",
+            "replacement-copy-pending",
             "database-replaced",
             "before-committed",
             "after-committed",
@@ -177,6 +190,15 @@ fn process_exit_at_each_restore_boundary() {
             let ready = base.path().join("ready");
             kill_at(workdir, &snapshot, &ready, mode, point);
             if point == "database-replaced" {
+                if mode == "inplace" {
+                    kill_at(
+                        workdir,
+                        &snapshot,
+                        &ready,
+                        "rollback",
+                        "rollback-copy-pending",
+                    );
+                }
                 kill_at(workdir, &snapshot, &ready, "rollback", "rollback-database");
             }
             if point == "after-committed" || mode == "inplace" {
@@ -189,11 +211,13 @@ fn process_exit_at_each_restore_boundary() {
                 compare(workdir, expected);
                 assert_eq!(reopened.session_for_test(), identity(expected).unwrap().id);
             } else {
-                assert!(
-                    Workspace::open(target.clone()).is_err(),
-                    "interrupted copy became visible"
-                );
-                assert!(!target.join(IDENTITY).exists());
+                if point == "database-replaced" || point == "before-committed" {
+                    assert!(
+                        Workspace::open(target.clone()).is_err(),
+                        "interrupted copy became visible"
+                    );
+                    assert!(!target.join(IDENTITY).exists());
+                }
                 Workspace::standalone(target.clone(), snapshot.clone()).unwrap();
                 compare(&target, &snapshot);
             }
@@ -235,7 +259,12 @@ fn snapshots_track_revisions_and_never_accept_other_workspaces() {
     let mut reopened = Workspace::open(a.path().into()).unwrap();
     assert!(reopened.auto().unwrap().is_string());
     assert!(auto_covered(&reopened.root, reopened.identity.id, &second).unwrap());
-    let stale = reopened.session().unwrap().content;
+    let stale = content::ContentPatch {
+        items: vec![],
+        nodes: vec![],
+        remove_items: vec![],
+        remove_nodes: vec![],
+    };
     assert!(reopened.save(stale, &first).is_err());
     assert_eq!(reopened.session().unwrap().revision, second);
 }
@@ -246,14 +275,222 @@ fn validates_database_changes_before_commit() {
     let mut workspace = Workspace::create(a.path().into(), "原子性").unwrap();
     edit(&mut workspace, "有效");
     let before = workspace.session().unwrap();
-    let mut invalid = before.content.clone();
-    invalid.nodes[0].parent_id = Some(invalid.nodes[0].id);
-    assert!(workspace.save(invalid, &before.revision).is_err());
+    let mut invalid = before.content.nodes[0].clone();
+    invalid.parent_id = Some(invalid.id);
+    let patch = content::ContentPatch {
+        items: vec![],
+        nodes: vec![invalid],
+        remove_items: vec![],
+        remove_nodes: vec![],
+    };
+    assert!(workspace.save(patch, &before.revision).is_err());
     assert_eq!(workspace.session().unwrap().revision, before.revision);
     assert_eq!(
         workspace.session().unwrap().content.nodes[0].parent_id,
         None
     );
+}
+
+#[test]
+fn failure_after_replacing_rows_rolls_back_sqlite_and_session_cache() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut workspace = Workspace::create(folder.path().into(), "写入回滚").unwrap();
+    edit(&mut workspace, "提交基线");
+    let before = workspace.session().unwrap();
+    let conn = workspace.conn.as_ref().unwrap();
+    conn.execute_batch("CREATE TEMP TRIGGER fail_link BEFORE INSERT ON node_tag BEGIN SELECT RAISE(ABORT, 'injected link failure'); END;").unwrap();
+    let mut update = before.content.nodes[0].clone();
+    update.description = "更新后准备提交".into();
+    let patch = content::ContentPatch {
+        items: vec![],
+        nodes: vec![update],
+        remove_items: vec![],
+        remove_nodes: vec![],
+    };
+    assert!(workspace
+        .save(patch, &before.revision)
+        .unwrap_err()
+        .to_string()
+        .contains("injected link failure"));
+    assert_eq!(workspace.session().unwrap().revision, before.revision);
+    assert_eq!(
+        workspace.session().unwrap().content.nodes[0].description,
+        before.content.nodes[0].description
+    );
+    let conn = workspace.conn.as_ref().unwrap();
+    assert_eq!(content::revision(conn).unwrap(), before.revision);
+    assert_eq!(
+        content::read(conn).unwrap().nodes[0].description,
+        before.content.nodes[0].description
+    );
+    assert_eq!(
+        conn.query_row::<u32, _, _>("SELECT count(*) FROM node_tag", [], |r| r.get(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn invalid_initial_import_never_publishes_a_partial_workspace_and_can_be_retried() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_owned();
+    let invalid = content::ContentPatch {
+        items: vec![],
+        nodes: vec![],
+        remove_items: vec![Uuid::new_v4()],
+        remove_nodes: vec![],
+    };
+    assert!(Workspace::create_imported(root.clone(), "拒绝导入", invalid).is_err());
+    assert!(!root.join(IDENTITY).exists() && !root.join(DATABASE).exists());
+    assert!(Workspace::create(root, "可以安全重试").is_ok());
+}
+
+#[test]
+fn committed_standalone_repairs_damaged_owned_file_and_preserves_other_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let original = folder.path().join("original");
+    let target = folder.path().join("target");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&target).unwrap();
+    let mut workspace = Workspace::create(original, "独立恢复").unwrap();
+    edit(&mut workspace, "一致的版本");
+    let (backup, _) = workspace.snapshot("manual").unwrap();
+    kill_at(
+        &target,
+        &backup,
+        &folder.path().join("ready"),
+        "standalone",
+        "after-committed",
+    );
+    fs::write(target.join(THEME), b"damaged while closed").unwrap();
+    fs::write(target.join("说明.txt"), b"keep local file").unwrap();
+    let mut recovered = Workspace::open(target.clone()).unwrap();
+    assert_eq!(
+        recovered.session().unwrap().content.nodes[0].name,
+        "一致的版本"
+    );
+    compare(&target, &backup);
+    assert_eq!(
+        fs::read(target.join("说明.txt")).unwrap(),
+        b"keep local file"
+    );
+    assert!(verify_snapshot(&backup).is_ok());
+}
+
+#[test]
+fn missing_protection_blocks_partial_open_until_the_snapshot_is_returned() {
+    let folder = tempfile::tempdir().unwrap();
+    let original = folder.path().join("original");
+    fs::create_dir(&original).unwrap();
+    let mut workspace = Workspace::create(original.clone(), "恢复保护").unwrap();
+    edit(&mut workspace, "恢复目标");
+    let (target, _) = workspace.snapshot("manual").unwrap();
+    edit(&mut workspace, "恢复前原始内容");
+    let (before, _) = workspace.snapshot("manual").unwrap();
+    drop(workspace);
+    kill_at(
+        &original,
+        &target,
+        &folder.path().join("ready"),
+        "inplace",
+        "database-replaced",
+    );
+    let marker: Marker = read_json(&original.join(MARKER)).unwrap();
+    let protected = original
+        .join("backups")
+        .join("manual")
+        .join(marker.old.unwrap().to_string());
+    let temporary = folder.path().join("held-protection");
+    fs::rename(&protected, &temporary).unwrap();
+    assert!(Workspace::open(original.clone()).is_err());
+    assert!(original.join(MARKER).is_file() && verify_snapshot(&target).is_ok());
+    fs::rename(temporary, protected).unwrap();
+    let _recovered = Workspace::open(original.clone()).unwrap();
+    compare(&original, &before);
+}
+
+#[test]
+fn json_export_preserves_live_and_external_backup_metadata() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let mut workspace = Workspace::create(root.clone(), "导出保护").unwrap();
+    edit(&mut workspace, "已提交");
+    let (backup, _) = workspace.snapshot("manual").unwrap();
+    for managed in [
+        root.join(IDENTITY),
+        root.join(THEME),
+        backup.join(MANIFEST),
+        backup.join(STATE),
+    ] {
+        let prior = fs::read(&managed).unwrap();
+        assert!(workspace.export(&managed, b"{}", true).is_err());
+        assert_eq!(fs::read(managed).unwrap(), prior);
+    }
+    let outside = folder.path().join("workspace.json");
+    workspace.export(&outside, b"{}", false).unwrap();
+    assert_eq!(fs::read(outside).unwrap(), b"{}");
+}
+
+#[test]
+fn incompatible_active_version_leaves_content_and_settings_unchanged() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_owned();
+    let mut workspace = Workspace::create(root.clone(), "兼容检查").unwrap();
+    edit(&mut workspace, "已保存内容");
+    drop(workspace);
+    let mut header: Identity = read_json(&root.join(IDENTITY)).unwrap();
+    header.data_version = 7;
+    write_json(&root.join(IDENTITY), &header).unwrap();
+    let before: Vec<_> = FILES
+        .iter()
+        .map(|file| fs::read(root.join(file)).unwrap())
+        .collect();
+    let error = Workspace::open(root.clone()).err().unwrap();
+    assert!(error.to_string().contains("工作区数据版本 7 不兼容"));
+    for (file, expected) in FILES.iter().zip(before) {
+        assert_eq!(fs::read(root.join(file)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn ordinary_nonempty_directory_is_rejected_without_creating_a_lock() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("existing.txt");
+    fs::write(&file, b"keep").unwrap();
+    assert!(Workspace::create(folder.path().into(), "拒绝覆盖").is_err());
+    assert!(Workspace::open(folder.path().into()).is_err());
+    assert!(!folder.path().join(LOCK).exists());
+    assert_eq!(fs::read(file).unwrap(), b"keep");
+}
+
+#[test]
+fn protection_failure_never_starts_replacing_the_active_snapshot() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("active");
+    fs::create_dir(&root).unwrap();
+    let mut workspace = Workspace::create(root.clone(), "保护前置条件").unwrap();
+    edit(&mut workspace, "备份版本");
+    let (snapshot, manifest) = workspace.snapshot("manual").unwrap();
+    let external = folder.path().join("moved-manual");
+    fs::rename(root.join("backups").join("manual"), &external).unwrap();
+    let source = external.join(snapshot.file_name().unwrap());
+    fs::write(
+        root.join("backups").join("manual"),
+        b"unwritable backup directory",
+    )
+    .unwrap();
+    edit(&mut workspace, "当前版本");
+    let before: Vec<_> = FILES
+        .iter()
+        .map(|file| fs::read(root.join(file)).unwrap())
+        .collect();
+    assert!(workspace.restore(source.clone()).is_err());
+    assert!(!root.join(MARKER).exists());
+    for (file, expected) in FILES.iter().zip(before) {
+        assert_eq!(fs::read(root.join(file)).unwrap(), expected);
+    }
+    assert_eq!(verify_snapshot(&source).unwrap(), manifest);
 }
 
 #[test]

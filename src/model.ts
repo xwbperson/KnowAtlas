@@ -31,8 +31,12 @@ export interface Content {
 export type Target = { type: Kind | 'node'; id: Id }
 export type Clip = { mode: 'copy' | 'cut'; target: Target; snapshot?: Content }
 
+export function hasNameLineBreak(value: string) {
+  return /[\r\n\u0085\u2028\u2029]/u.test(value)
+}
+
 export function nameOf(value: string): string {
-  if (/[\r\n\u0085\u2028\u2029]/u.test(value)) throw new Error('名称只能占一行')
+  if (hasNameLineBreak(value)) throw new Error('名称只能占一行')
   const name = value.replace(/^[\p{White_Space}\uFEFF]+|[\p{White_Space}\uFEFF]+$/gu, '').normalize('NFC')
   if (!name) throw new Error('请输入名称')
   return name
@@ -220,12 +224,12 @@ export function editDescription(index: Index, id: Id, value: string) {
   return true
 }
 
-export function editTag(index: Index, id: Id, value: string, remove = false) {
+export function editTags(index: Index, id: Id, tags: string[]) {
   const node = requireNode(index, id)
-  const tag = nameOf(value)
-  const existing = node.tags.includes(tag)
-  if (existing === !remove) return false
-  node.tags = remove ? node.tags.filter(label => label !== tag) : [...node.tags, tag]
+  const normalized = tags.map(nameOf)
+  if (new Set(normalized).size !== normalized.length) throw new Error('节点中存在同名标签')
+  if (node.tags.length === normalized.length && node.tags.every((label, i) => label === normalized[i])) return false
+  node.tags = normalized
   touch(node)
   return true
 }

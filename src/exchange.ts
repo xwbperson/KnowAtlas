@@ -286,6 +286,27 @@ export function exportExchange(kind: Exchange['kind'], index: Index, workspaceNa
 export type ImportRoot = { name: string; conflict: boolean; type: 'node' | 'tree' | 'folder'; entry: PackageItem | PackageNode }
 export type ImportChoice = { name: string; skip: boolean }
 
+export function importTotals(roots: ImportRoot[], skipped: Set<number>) {
+  const tags = new Set<string>()
+  let retained = 0, excluded = 0
+  for (const [i, root] of roots.entries()) {
+    const pending = [root.entry]
+    const include = !skipped.has(i)
+    while (pending.length) {
+      const entry = pending.pop()!
+      if (include) retained++
+      else excluded++
+      if ('children' in entry) {
+        if (include) for (const tag of entry.tags) tags.add(tag)
+        for (const child of entry.children) pending.push(child)
+      } else if (entry.type === 'tree') pending.push(entry.value.root)
+      else for (const item of entry.value.items) pending.push(item)
+    }
+  }
+  return { retained, excluded, tags: [...tags] }
+}
+
+
 export function prepareImport(exchange: Exclude<Exchange, { kind: 'theme' }>, index: Index, folder: Parent, node: Parent) {
   const target = exchange.kind === 'workspace' ? null : folder
   if (target && index.items.get(target)?.kind !== 'folder') throw new Error('请选择目标文件夹')

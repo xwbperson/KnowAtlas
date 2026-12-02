@@ -8,10 +8,11 @@ import { useController } from './controller'
 import { BackupList, ImportPanel, Modal, NameInput, PopupMenu, Startup, ThemePanel, type MenuEntry } from './dialogs'
 import { exportExchange, importContent, parseExchange, prepareImport, type Exchange } from './exchange'
 import { MathText } from './formula'
-import { addItem, addNode, copyInto, descendants, directoryPath, editTag, indexContent, move, nameOf, nodePath, removal, remove, rename,
+import { addItem, addNode, copyInto, descendants, directoryPath, indexContent, move, nameOf, nodePath, removal, remove, rename,
   type Clip, type Id, type Index, type Item, type Kind, type Parent, type Target } from './model'
 import { Directory, FolderPage, Inspector, Overview, SearchPanel } from './panels'
-import { api, branchCollapse, collapseAt, initialTree, type Backup, type Session, type TreeView } from './store'
+import { api, branchCollapse, collapseAt, initialTree, record, type Backup, type History, type Session, type TreeView } from './store'
+import { contentPatch, diffContent } from './changes'
 
 const emptyIndex = indexContent({ items: [], nodes: [] })
 const textField = (form: FormData, key = 'name') => String(form.get(key) ?? '')
@@ -31,7 +32,7 @@ export default function App() {
   const [unselected, setUnselected] = useState(false)
   const [focus, setFocus] = useState<'canvas' | 'directory'>('canvas')
   const canvas = useRef<CanvasActions>(null)
-  const pendingCenter = useRef<Id | undefined>(undefined)
+  const pendingPosition = useRef<{ id: Id; mode: 'center' | 'reveal' } | undefined>(undefined)
   const shortcuts = useRef<(event: KeyboardEvent) => void>(() => {})
   const closeAction = useRef<() => void>(() => {})
   const isDesktop = '__TAURI_INTERNALS__' in window
@@ -42,9 +43,14 @@ export default function App() {
     return value
   }
 
-  function install(value: Session | null) {
+  function getIndex(value = current()) {
+    return value.content === session?.content ? index : indexContent(value.content)
+  }
+
+  function install(value: Session | null, history?: History) {
     if (!value || value.token !== ctl.state.current.current?.token) {
-      ctl.install(value)
+      pendingPosition.current = undefined
+      ctl.install(value, history)
       setClip(undefined)
       setUnselected(false)
     }
@@ -54,14 +60,14 @@ export default function App() {
     const active = ctl.state.current.current
     if (!active) return
     ctl.view(view => {
-      const viewOfTree = view.trees[id] ?? initialTree(indexContent(active.content), id, active.settings)
+      const viewOfTree = view.trees[id] ?? initialTree(getIndex(active), id, active.settings)
       return { ...view, trees: { ...view.trees, [id]: { ...viewOfTree, ...partial, updatedAt: new Date().toISOString() } } }
     })
   }
 
   function showDirectory(id: Parent) {
     const value = current()
-    const actual = indexContent(value.content)
+    const actual = getIndex(value)
     const item = id ? actual.items.get(id) : null
     if (id && !item) return
     const parents = directoryPath(actual, item?.parentId ?? null).map(entry => entry.id)
@@ -74,37 +80,40 @@ export default function App() {
     }))
   }
 
-  function showNode(id: Id, center = false) {
+  function showNode(id: Id, position?: 'center' | 'reveal') {
     const value = current()
-    const actual = indexContent(value.content)
+    const actual = getIndex(value)
     const item = actual.nodes.get(id)
     if (!item) return
     if (value.view.tree !== item.treeId) showDirectory(item.treeId)
     const previous = current().view.trees[item.treeId] ?? initialTree(actual, item.treeId, value.settings)
     const visibleParents = new Set(nodePath(actual, id).slice(0, -1).map(ancestor => ancestor.id))
-    const collapsed = previous.collapsed.filter(folded => !visibleParents.has(folded))
-    if (center) pendingCenter.current = id
+    const collapsed = previous.collapsed.some(folded => visibleParents.has(folded))
+      ? previous.collapsed.filter(folded => !visibleParents.has(folded)) : previous.collapsed
+    pendingPosition.current = position ? { id, mode: position } : undefined
     setUnselected(false)
     setFocus('canvas')
     updateTree(item.treeId, { selected: id, collapsed })
   }
 
   useEffect(() => {
-    if (pendingCenter.current && pendingCenter.current === selectedTree?.selected) {
-      canvas.current?.center(pendingCenter.current)
-      pendingCenter.current = undefined
+    const request = pendingPosition.current
+    if (request && request.id === selectedTree?.selected && canvas.current) {
+      pendingPosition.current = undefined
+      canvas.current[request.mode](request.id)
+      canvas.current.focus(request.id)
     }
   }, [selectedTree])
 
   function pickDirectory(id: Parent) {
     setFocus('directory')
-    void ctl.run(async () => { await ctl.flushView(); showDirectory(id) })
+    void ctl.run(async () => { await ctl.flushView(); showDirectory(id) }, { whenBusy: 'navigate' })
   }
-  function pickNode(id: Parent) {
+  function pickNode(id: Parent, follow = false) {
     void ctl.run(() => {
-      if (id) showNode(id)
+      if (id) showNode(id, follow ? 'reveal' : undefined)
       else setUnselected(true)
-    })
+    }, { whenBusy: 'navigate' })
   }
   function toggleFolder(id: Id) {
     ctl.view(view => ({ ...view, openFolders: view.openFolders.includes(id)
@@ -142,13 +151,13 @@ export default function App() {
   }
   function createNode(id: Id, sibling = false) {
     void ctl.run(async () => {
-      const selected = indexContent(current().content).nodes.get(id)
+      const selected = getIndex().nodes.get(id)
       if (!selected || (sibling && !selected.parentId)) return
       const parent = sibling ? selected.parentId! : id
       const result = await nameDialog(sibling ? '添加同级节点' : '添加子节点', '', async value => {
         let created: Id | undefined
         await ctl.command((data, fresh) => { created = addNode(data, fresh, parent, value, sibling ? id : undefined).id; return true })
-        if (created) showNode(created, true)
+        if (created) showNode(created, 'center')
       }, '添加')
       if (result !== 'third') requestAnimationFrame(() => canvas.current?.focus())
     })
@@ -156,7 +165,7 @@ export default function App() {
 
   function renameTarget(target: Target) {
     void ctl.run(async () => {
-      const fresh = indexContent(current().content)
+      const fresh = getIndex()
       const object = target.type === 'node' ? fresh.nodes.get(target.id) : fresh.items.get(target.id)
       if (!object) return
       if (target.type === 'node') showNode(target.id)
@@ -167,7 +176,7 @@ export default function App() {
 
   function deleteTarget(target: Target) {
     void ctl.run(async () => {
-      const fresh = indexContent(current().content)
+      const fresh = getIndex()
       const deleted = removal(fresh, target)
       const label = (deleted.items[0] ?? deleted.nodes[0])!.name
       const wholeTrees = deleted.items.filter(item => item.kind === 'tree').length
@@ -189,7 +198,7 @@ export default function App() {
   function movePicker(target: Target, mode: 'move' | 'copy' = 'move') {
     void ctl.run(async () => {
       const source = current()
-      const fresh = indexContent(source.content)
+      const fresh = getIndex(source)
       const original = target.type === 'node' ? fresh.nodes.get(target.id) : fresh.items.get(target.id)
       if (!original) return
       const candidates = target.type === 'node'
@@ -217,7 +226,7 @@ export default function App() {
             destination = copyInto(data, active, fresh, target, parent, name)
             return true
           })
-          if (destination.type === 'node') showNode(destination.id, true)
+          if (destination.type === 'node') showNode(destination.id, 'center')
           else showDirectory(destination.id)
         },
       })
@@ -240,7 +249,7 @@ export default function App() {
       const snapshot = indexContent(clip.snapshot ?? current().content)
       const object = clip.target.type === 'node' ? snapshot.nodes.get(clip.target.id) : snapshot.items.get(clip.target.id)
       if (!object) throw new Error('剪贴板中的对象已不存在')
-      const fresh = indexContent(current().content)
+      const fresh = getIndex()
       const siblings = type === 'node' ? (fresh.children.get(parent) ?? [])
         : (fresh.directory.get(parent) ?? []).filter(item => item.kind === clip.target.type)
       const collision = siblings.some(item => item.name === object.name && (clip.mode === 'copy' || item.id !== object.id))
@@ -252,7 +261,7 @@ export default function App() {
           return true
         })
         if (clip.mode === 'cut' && changed) setClip(undefined)
-        if (result.type === 'node') showNode(result.id, true)
+        if (result.type === 'node') showNode(result.id, 'center')
         else showDirectory(result.id)
       }
       if (collision) await nameDialog('粘贴时重命名', object.name + ' 副本', commit, '粘贴')
@@ -260,29 +269,27 @@ export default function App() {
     })
   }
 
-  function tags(id: Id, value: string, remove = false) {
-    void ctl.run(async () => { await ctl.command((_data, fresh) => editTag(fresh, id, value, remove)) })
-  }
-
   function exportJson(kind: Exchange['kind'], id: Parent = null) {
     void ctl.run(async () => {
       await ctl.flushView()
       const value = current()
-      const actual = indexContent(value.content)
-      const suggested = (id ? actual.items.get(id)?.name ?? actual.nodes.get(id)?.name ?? value.identity.name
-        : kind === 'theme' ? value.theme.name : value.identity.name).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 96)
+      const actual = getIndex(value)
+      const label = id ? actual.items.get(id)?.name ?? actual.nodes.get(id)?.name ?? value.identity.name
+        : kind === 'theme' ? value.theme.name : value.identity.name
+      const suggested = [...label.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')].slice(0, 96).join('').replace(/[. ]+$/u, '')
+      const reserved = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(suggested)
       const data = exportExchange(kind, actual, value.identity.name, id, value.theme)
-      const path = await api.pick('export', suggested + '.json')
+      const path = await api.pick('export', (reserved ? 'KnowAtlas-' + suggested : suggested || 'KnowAtlas') + '.json')
       if (!path) return
       try {
-        await api.write(path, data, false)
+        await api.write(value, path, data, false)
       } catch (error) {
         // The host's no-clobber write is authoritative even after the native picker returns.
         const exists = /already exists|file exists|os error (80|183)|文件已存在|无法创建已存在/i.test(String(error))
         if (!exists) throw error
         const result = await ctl.ask({ title: '覆盖现有 JSON 文件？', confirm: '覆盖', body: <p className="break-path">{path}</p> })
         if (result !== 'confirm') return
-        await api.write(path, data, true)
+        await api.write(value, path, data, true)
       }
       ctl.notify('JSON 已导出')
     }, { indicator: true })
@@ -301,7 +308,7 @@ export default function App() {
           apply: async () => { await ctl.settings('theme', exchange.payload); ctl.notify('主题已应用') } })
         return
       }
-      const existing = create ? emptyIndex : indexContent(current().content)
+      const existing = create ? emptyIndex : getIndex()
       const plan = prepareImport(exchange, existing, destination, parent)
       const label = exchange.kind === 'subtree' ? nodePath(existing, plan.target!).map(node => node.name).join(' / ')
         : directoryPath(existing, plan.target).map(item => item.name).join(' / ') || '工作区根目录'
@@ -310,23 +317,34 @@ export default function App() {
         apply: async form => {
           const choices = plan.roots.map((root, offset) => ({ name: root.conflict ? textField(form, 'rename-' + offset) : root.name,
             skip: form.has('skip-' + offset) }))
-          if (create) {
-            const folder = await api.pick('directory')
-            if (!folder) throw new Error('请选择一个空目录')
-            install(await api.session('create', folder, exchange.kind === 'workspace' ? exchange.payload.name : 'KnowAtlas'))
-          }
-          await ctl.flushView()
-          const value = current()
-          if ((exchange.kind === 'workspace' && !create && value.content.items.length && choices.some(choice => !choice.skip)) || exchange.count >= 1000) {
-            await api.backups(value, 'protected')
-          }
           let first: Target | undefined
-          const changed = await ctl.command((data, fresh) => {
-            const added = importContent(data, fresh, plan.target, plan.roots, choices)
+          let changed: boolean
+          if (create) {
+            if (exchange.kind !== 'workspace') throw new Error('创建工作区需要 workspace 类型的 JSON')
+            const folder = await api.pick('directory')
+            if (!folder) return
+            const before = { items: [], nodes: [] }
+            const data = { items: [], nodes: [] }
+            const added = importContent(data, indexContent(data), plan.target, plan.roots, choices)
+            const change = diffContent(before, data)
+            changed = added.length > 0
             first = added[0]
-            return added.length > 0
-          })
-          if (first?.type === 'node') showNode(first.id, true)
+            const opened = await api.session('create', folder, exchange.payload.name, undefined, contentPatch(change, 'after'))
+            install(opened, changed ? record({ undo: [], redo: [] }, change) : undefined)
+          } else {
+            await ctl.flushView()
+            const value = current()
+            changed = await ctl.command((data, fresh) => {
+              const added = importContent(data, fresh, plan.target, plan.roots, choices)
+              first = added[0]
+              return added.length > 0
+            }, async patch => {
+              if ((exchange.kind === 'workspace' && value.content.items.length) || patch.items.length + patch.nodes.length >= 1000) {
+                await api.backups(value, 'protected')
+              }
+            })
+          }
+          if (first?.type === 'node') showNode(first.id, 'center')
           else if (first) showDirectory(first.id)
           ctl.notify(changed ? '导入完成' : '导入完成，内容无变更')
         },
@@ -366,22 +384,30 @@ export default function App() {
     }, { indicator: true })
   }
 
-  function restore() {
+  function restore(external = false) {
     void ctl.run(async () => {
       await ctl.flushView()
       const value = current()
-      const entries = await api.backups<Backup[]>(value, 'list')
-      let source = ''
-      const selected = await ctl.ask({ title: '查看工作区备份', body: <BackupList backups={entries} />,
-        confirm: entries.some(entry => entry.valid) ? '使用所选备份' : undefined, cancel: '关闭',
-        apply: form => { source = textField(form, 'backup') } })
-      if (selected !== 'confirm' || !source) return
+      let source: string | null = null
+      if (external) source = await api.pick('directory')
+      else {
+        const entries = await api.backups<Backup[]>(value, 'list')
+        const selected = await ctl.ask({ title: '查看工作区备份', body: <BackupList backups={entries} />,
+          confirm: entries.some(entry => entry.valid) ? '使用所选备份' : undefined, cancel: '关闭',
+          apply: form => { source = textField(form, 'backup') } })
+        if (selected !== 'confirm') return
+      }
+      if (!source) return
+      const chosen = source
+      const backup = await api.checkBackup(chosen)
+      if (backup.workspaceId !== value.identity.id) throw new Error('此备份属于其他工作区。可从启动页恢复到新目录。')
       await ctl.ask({ title: '恢复所选备份？', danger: true, confirm: '恢复工作区',
-        body: <p>恢复将替换当前内容、主题和浏览状态。应用会先为当前工作区建立保护备份。</p>,
+        body: <><p>将恢复「{backup.name}」截至 {new Date(backup.createdAt).toLocaleString('zh-CN')} 的内容、主题和浏览状态。</p>
+          <p>应用会先为当前工作区建立保护备份。</p></>,
         apply: async () => {
           const previous = current()
           try {
-            install(await api.backups<Session>(previous, 'restore', source))
+            install(await api.backups<Session>(previous, 'restore', chosen))
             ctl.notify('工作区已恢复')
           } catch (error) {
             try { await api.session('open', previous.path) }
@@ -418,12 +444,12 @@ export default function App() {
       const active = current()
       // A result click submits the native modal form, keeping the same focus lifecycle as Escape.
       await ctl.ask({ title: '搜索知识', cancel: '关闭',
-        body: <SearchPanel view={active.view} index={indexContent(active.content)} go={value => {
+        body: <SearchPanel view={active.view} index={getIndex(active)} go={value => {
           target = value
           document.querySelector<HTMLFormElement>('dialog[open] form')?.requestSubmit()
         }} /> })
       if (!target) return
-      if (target.type === 'node') showNode(target.id, true)
+      if (target.type === 'node') showNode(target.id, 'center')
       else showDirectory(target.id)
     })
   }
@@ -431,7 +457,7 @@ export default function App() {
   function overview() {
     void ctl.run(async () => {
       let selected: Parent | undefined
-      await ctl.ask({ title: '知识概览', cancel: '关闭', body: <Overview index={indexContent(current().content)} go={id => {
+      await ctl.ask({ title: '知识概览', cancel: '关闭', body: <Overview index={getIndex()} go={id => {
         selected = id
         document.querySelector<HTMLFormElement>('dialog[open] form')?.requestSubmit()
       }} /> })
@@ -461,7 +487,8 @@ export default function App() {
       { text: '导出主题', run: () => exportJson('theme') },
       null,
       { text: '立即备份', run: manualBackup, icon: <Archive /> },
-      { text: '查看和恢复备份', run: restore },
+      { text: '查看和恢复备份', run: () => restore() },
+      { text: '从外部备份还原…', run: () => restore(true) },
     ], true)
   }
 
@@ -511,7 +538,7 @@ export default function App() {
         { text: '移动至…', run: () => movePicker(target) },
       ] : []),
       { text: '粘贴为子树', run: () => paste(hit.id, 'node'), shortcut: 'Ctrl+V', disabled: clip?.target.type !== 'node' },
-      { text: '定位节点', run: () => void ctl.run(() => showNode(hit.id, true)), icon: <LocateFixed /> },
+      { text: '定位节点', run: () => void ctl.run(() => showNode(hit.id, 'center')), icon: <LocateFixed /> },
       { text: hit.parentId ? '导出子树' : '导出知识树',
         run: () => exportJson(hit.parentId ? 'subtree' : 'tree', hit.parentId ? hit.id : clipboardTree!.id), icon: <ArrowUpFromLine /> },
       ...(hit.parentId ? [{ text: '删除子树', run: () => deleteTarget(target), shortcut: 'Delete', danger: true, icon: <Trash2 /> }] : []),
@@ -578,12 +605,15 @@ export default function App() {
     else if (event.ctrlKey && key === '0' && tree) action = () => canvas.current?.reset()
     else if (key === 'F2' && selected) action = () => renameTarget(selected)
     else if (key === 'Delete' && selected && (selected.type !== 'node' || node?.parentId)) action = () => deleteTarget(selected)
-    else if (canvasFocus && (event.target as HTMLElement)?.closest('.canvas') && !(event.target as HTMLElement)?.closest('.canvas-tools,.node-fold') && node && !unselected) {
-      if (key === 'Tab' && !event.shiftKey) action = () => createNode(node.id)
+    else if (canvasFocus && (event.target as HTMLElement)?.closest('.canvas') && !(event.target as HTMLElement)?.closest('.canvas-controls,.node-fold')) {
+      if (!node || unselected) {
+        if (key.startsWith('Arrow') && tree?.rootId) action = () => pickNode(tree.rootId, true)
+      }
+      else if (key === 'Tab' && !event.shiftKey) action = () => createNode(node.id)
       else if (key === 'Enter' && node.parentId) action = () => createNode(node.id, true)
       else if (key.startsWith('Arrow')) action = () => {
         const id = canvas.current?.step(key)
-        if (id) pickNode(id)
+        if (id) pickNode(id, true)
       }
       else if (key === 'Escape') action = () => pickNode(null)
     }
@@ -593,7 +623,7 @@ export default function App() {
     await ctl.flushView()
     await api.session('close')
     await getCurrentWindow().destroy()
-  })
+  }, { whenBusy: 'close' })
 
   useEffect(() => {
     const listener = (event: KeyboardEvent) => shortcuts.current(event)
@@ -674,6 +704,7 @@ export default function App() {
           {tree?.rootId && selectedTree ? <div className="map-frame">
             <Canvas key={tree.id} ref={canvas} index={index} root={tree.rootId} view={unselected ? { ...selectedTree, selected: '' } : selectedTree}
               theme={session.theme} update={partial => updateTree(tree.id, partial)} select={pickNode}
+              minimap={{ shown: browser.showMinimap, toggle: () => ctl.view(view => ({ ...view, showMinimap: !view.showMinimap })) }}
               rename={id => renameTarget({ type: 'node', id })} toggle={toggleBranch} context={canvasMenu}
               drop={(id, parent, after) => moveDirect({ type: 'node', id }, parent, after)} note={ctl.notify} />
             {!treeCount && <div className="root-hint"><button className="text-button" onClick={() => createNode(tree.rootId!)}><Plus size={15} /> 添加首个子节点</button><kbd>Tab</kbd></div>}
@@ -685,8 +716,7 @@ export default function App() {
           <header className="pane-head"><h2>节点属性</h2>
             <button className="icon" title="折叠节点属性" aria-label="折叠节点属性" onClick={() => ctl.view(view => ({ ...view, hideRight: true }))}><PanelRight /></button>
           </header>
-          <Inspector node={unselected ? undefined : node} selection={unselected ? null : node?.id ?? null} index={index} controller={ctl}
-            addTag={(tag, remove) => { if (node) tags(node.id, tag, remove) }} />
+          <Inspector node={unselected ? undefined : node} selection={unselected ? null : node?.id ?? null} index={index} controller={ctl} />
         </aside>}
       </div>
       <footer className="status-bar">

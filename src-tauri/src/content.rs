@@ -42,6 +42,48 @@ pub struct Content {
     pub nodes: Vec<Node>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContentPatch {
+    pub items: Vec<Item>,
+    pub nodes: Vec<Node>,
+    pub remove_items: Vec<Uuid>,
+    pub remove_nodes: Vec<Uuid>,
+}
+
+fn apply_rows<T: Clone>(
+    current: &[T],
+    upserts: &[T],
+    removals: &[Uuid],
+    id: impl Fn(&T) -> Uuid,
+) -> Result<Vec<T>> {
+    let mut incoming: HashMap<_, _> = upserts.iter().map(|row| (id(row), row)).collect();
+    let mut deleted: HashSet<_> = removals.iter().copied().collect();
+    if incoming.len() != upserts.len()
+        || deleted.len() != removals.len()
+        || deleted.iter().any(|key| incoming.contains_key(key))
+    {
+        return Err(err("变更包含重复或冲突的对象 ID"));
+    }
+
+    let mut result = Vec::with_capacity(current.len() + upserts.len());
+    for row in current {
+        let key = id(row);
+        if !deleted.remove(&key) {
+            result.push(incoming.remove(&key).unwrap_or(row).clone());
+        }
+    }
+    if !deleted.is_empty() {
+        return Err(err("要删除的对象已不存在"));
+    }
+    for row in upserts {
+        if incoming.contains_key(&id(row)) {
+            result.push(row.clone());
+        }
+    }
+    Ok(result)
+}
+
 pub fn name(value: &str) -> Result<String> {
     if value.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']) {
         return Err(err("名称只能占一行"));
@@ -225,23 +267,23 @@ pub fn verify(path: &Path, id: Uuid) -> Result<String> {
 }
 
 // Called only for active data after acquiring the lock and settling recovery.
-pub fn prepare_active(path: &Path, id: Uuid) -> Result<String> {
+pub fn prepare_active(path: &Path, id: Uuid) -> Result<(String, Content)> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    inspect(&conn, id)?;
+    let data = inspect(&conn, id)?;
     if conn
         .prepare("SELECT 1 FROM meta WHERE key='revision'")?
         .exists([])?
     {
-        return revision(&conn);
+        return Ok((revision(&conn)?, data));
     }
     drop(conn);
     let conn = open(path)?;
     let revision = Uuid::new_v4().to_string();
     conn.execute("INSERT INTO meta VALUES ('revision',?1)", [&revision])?;
-    Ok(revision)
+    Ok((revision, data))
 }
 
-fn inspect(conn: &Connection, id: Uuid) -> Result<()> {
+fn inspect(conn: &Connection, id: Uuid) -> Result<Content> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != 1 {
         return Err(err(format!("数据库版本 {version} 不兼容")));
@@ -255,7 +297,9 @@ fn inspect(conn: &Connection, id: Uuid) -> Result<()> {
     if workspace != id.to_string() || integrity != "ok" || violations {
         return Err(err("数据库身份或完整性校验失败"));
     }
-    validate(&read(conn)?)
+    let data = read(conn)?;
+    validate(&data)?;
+    Ok(data)
 }
 
 pub fn read(conn: &Connection) -> Result<Content> {
@@ -270,51 +314,65 @@ pub fn read(conn: &Connection) -> Result<Content> {
     })
 }
 
-pub fn write(conn: &mut Connection, content: Content, expected: &str) -> Result<String> {
-    validate(&content)?;
+pub fn write(
+    conn: &mut Connection,
+    current: &mut Content,
+    patch: ContentPatch,
+    expected: &str,
+) -> Result<String> {
     let tx = conn.transaction()?;
     if revision(&tx)? != expected {
         return Err(err("保存基线已改变，请重新打开工作区"));
     }
 
+    if patch.items.is_empty()
+        && patch.nodes.is_empty()
+        && patch.remove_items.is_empty()
+        && patch.remove_nodes.is_empty()
+    {
+        return Ok(expected.to_string());
+    }
+    let candidate = Content {
+        items: apply_rows(&current.items, &patch.items, &patch.remove_items, |row| {
+            row.id
+        })?,
+        nodes: apply_rows(&current.nodes, &patch.nodes, &patch.remove_nodes, |row| {
+            row.id
+        })?,
+    };
+    validate(&candidate)?;
+
     // A command may affect several parent/sort keys. Remove only changed rows before
     // inserting replacements so a rename or reorder cannot hit transient uniqueness conflicts.
-    tx.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS incoming_item(id TEXT PRIMARY KEY, body TEXT);
-                      CREATE TEMP TABLE IF NOT EXISTS incoming_node(id TEXT PRIMARY KEY, body TEXT);
-                      DELETE FROM incoming_item; DELETE FROM incoming_node;",
-    )?;
-    let item_rows = content
-        .items
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let node_rows = content
-        .nodes
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
     {
-        let mut stage_item = tx.prepare("INSERT INTO incoming_item VALUES(?1,?2)")?;
-        let mut stage_node = tx.prepare("INSERT INTO incoming_node VALUES(?1,?2)")?;
-        for (item, body) in content.items.iter().zip(&item_rows) {
-            stage_item.execute((item.id.to_string(), body))?;
+        let mut delete_item = tx.prepare("DELETE FROM item WHERE id=?1")?;
+        let mut delete_node = tx.prepare("DELETE FROM node WHERE id=?1")?;
+        let mut unlink = tx.prepare("DELETE FROM node_tag WHERE node=?1")?;
+        for id in patch
+            .remove_nodes
+            .iter()
+            .copied()
+            .chain(patch.nodes.iter().map(|node| node.id))
+        {
+            let id = id.to_string();
+            unlink.execute([&id])?;
+            delete_node.execute([&id])?;
         }
-        for (node, body) in content.nodes.iter().zip(&node_rows) {
-            stage_node.execute((node.id.to_string(), body))?;
+        for id in patch
+            .remove_items
+            .iter()
+            .copied()
+            .chain(patch.items.iter().map(|item| item.id))
+        {
+            delete_item.execute([id.to_string()])?;
         }
     }
-    tx.execute_batch("DELETE FROM node_tag WHERE node NOT IN (SELECT n.id FROM node n JOIN incoming_node i ON n.id=i.id AND n.body=i.body);
-                      DELETE FROM node WHERE NOT EXISTS(SELECT 1 FROM incoming_node i WHERE i.id=node.id AND i.body=node.body);
-                      DELETE FROM item WHERE NOT EXISTS(SELECT 1 FROM incoming_item i WHERE i.id=item.id AND i.body=item.body);")?;
     {
-        let mut put_item =
-            tx.prepare("INSERT INTO item VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO NOTHING")?;
-        let mut put_node =
-            tx.prepare("INSERT INTO node VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO NOTHING")?;
+        let mut put_item = tx.prepare("INSERT INTO item VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+        let mut put_node = tx.prepare("INSERT INTO node VALUES(?1,?2,?3,?4,?5,?6)")?;
         let mut tag = tx.prepare("INSERT INTO tag VALUES(?1,?2) ON CONFLICT(name) DO NOTHING")?;
         let mut link = tx.prepare("INSERT INTO node_tag SELECT ?1,id,?2 FROM tag WHERE name=?3")?;
-        for (item, body) in content.items.iter().zip(&item_rows) {
+        for item in &patch.items {
             put_item.execute((
                 item.id.to_string(),
                 item.parent_id.map(|id| id.to_string()),
@@ -322,24 +380,25 @@ pub fn write(conn: &mut Connection, content: Content, expected: &str) -> Result<
                 &item.name,
                 item.order,
                 item.root_id.map(|id| id.to_string()),
-                body,
+                serde_json::to_string(item)?,
             ))?;
         }
-        for (node, body) in content.nodes.iter().zip(&node_rows) {
+        let mut labels = HashSet::new();
+        for node in &patch.nodes {
             let id = node.id.to_string();
-            let inserted = put_node.execute((
+            put_node.execute((
                 &id,
                 node.tree_id.to_string(),
                 node.parent_id.map(|id| id.to_string()),
                 &node.name,
                 node.order,
-                body,
+                serde_json::to_string(node)?,
             ))?;
-            if inserted > 0 {
-                for (pos, label) in node.tags.iter().enumerate() {
+            for (pos, label) in node.tags.iter().enumerate() {
+                if labels.insert(label) {
                     tag.execute((Uuid::new_v4().to_string(), label))?;
-                    link.execute((&id, pos, label))?;
                 }
+                link.execute((&id, pos, label))?;
             }
         }
     }
@@ -349,5 +408,6 @@ pub fn write(conn: &mut Connection, content: Content, expected: &str) -> Result<
         [&new_revision],
     )?;
     tx.commit()?;
+    *current = candidate;
     Ok(new_revision)
 }

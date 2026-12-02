@@ -23,6 +23,13 @@ const LOCK: &str = ".workspace.lock";
 const RECOVERY: &str = ".recovery";
 const MARKER: &str = ".recovery/transaction.json";
 const MANIFEST: &str = "manifest.json";
+const OWNER: &str = ".owner";
+const REPLACEMENT: &str = ".pending-write";
+const SQLITE_SIDECARS: [&str; 3] = [
+    "data/knowledge.db-wal",
+    "data/knowledge.db-shm",
+    "data/knowledge.db-journal",
+];
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -78,6 +85,7 @@ pub struct Session {
 
 pub struct Workspace {
     conn: Option<Connection>,
+    data: content::Content,
     _lock: File,
     pub root: PathBuf,
     pub token: String,
@@ -158,7 +166,7 @@ fn object(root: &Path, relative: &str) -> Result<Value> {
     Ok(value)
 }
 
-pub fn atomic_file(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+fn atomic_file(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -192,6 +200,40 @@ fn atomic_copy(from: &Path, to: &Path) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     std::io::copy(&mut File::open(from)?, &mut temp)?;
     persist(temp, to, true)
+}
+
+fn recovery_write(
+    stage: &Path,
+    to: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let pending = safe_path(stage, REPLACEMENT)?;
+    remove_file(&pending)?;
+    let parent = to.parent().ok_or_else(|| err("文件缺少父目录"))?;
+    fs::create_dir_all(parent)?;
+    let mut file = File::create_new(&pending)?;
+    write(&mut file)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(pending, to).map_err(|error| err(format!("无法替换 {}。{error}", to.display())))?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn recovery_copy(stage: &Path, from: &Path, to: &Path, copied: impl FnOnce()) -> Result<()> {
+    recovery_write(stage, to, |file| {
+        std::io::copy(&mut File::open(from)?, file)?;
+        copied();
+        Ok(())
+    })
+}
+
+fn recovery_json<T: Serialize>(stage: &Path, to: &Path, value: &T) -> Result<()> {
+    recovery_write(stage, to, |file| {
+        serde_json::to_writer_pretty(file, value)?;
+        Ok(())
+    })
 }
 
 fn checksum(path: &Path) -> Result<String> {
@@ -236,11 +278,7 @@ fn verify_files(root: &Path, manifest: &Manifest) -> Result<()> {
             return Err(err(format!("备份文件校验失败：{file}")));
         }
     }
-    for sidecar in [
-        "data/knowledge.db-wal",
-        "data/knowledge.db-shm",
-        "data/knowledge.db-journal",
-    ] {
+    for sidecar in SQLITE_SIDECARS {
         if safe_path(root, sidecar)?.exists() {
             return Err(err("备份数据库存在未预期的 SQLite 日志"));
         }
@@ -276,9 +314,9 @@ fn staged(root: &Path, id: Uuid) -> Result<PathBuf> {
     safe_path(root, &format!("{RECOVERY}/stage-{id}"))
 }
 
-fn copy_managed(from: &Path, to: &Path) -> Result<()> {
+fn copy_managed(stage: &Path, from: &Path, to: &Path) -> Result<()> {
     for file in FILES {
-        atomic_copy(&safe_path(from, file)?, &safe_path(to, file)?)?;
+        recovery_copy(stage, &safe_path(from, file)?, &safe_path(to, file)?, || {})?;
     }
     Ok(())
 }
@@ -306,18 +344,43 @@ fn clear_stage(root: &Path, path: &Path) -> Result<()> {
         return Ok(());
     };
     let folder = staged(root, id)?;
-    if read_json::<Uuid>(&safe_path(&folder, ".owner")?).ok() != Some(id) {
+    if !stage_owned(&folder, id)? {
+        // A crash can occur between creating the empty directory and stamping ownership.
+        remove_empty(&folder);
         return Ok(());
     }
-    for file in FILES.into_iter().chain([MANIFEST]) {
+    for file in FILES
+        .into_iter()
+        .chain(SQLITE_SIDECARS)
+        .chain([MANIFEST, REPLACEMENT])
+    {
         remove_file(&safe_path(&folder, file)?)?;
     }
     for dir in ["config", "state", "data"] {
         remove_empty(&safe_path(&folder, dir)?);
     }
-    remove_file(&safe_path(&folder, ".owner")?)?;
+    remove_file(&safe_path(&folder, OWNER)?)?;
     remove_empty(&folder);
     Ok(())
+}
+
+fn stage_owned(folder: &Path, id: Uuid) -> Result<bool> {
+    let owner = safe_path(folder, OWNER)?;
+    match fs::metadata(&owner) {
+        Ok(meta) => {
+            Ok(meta.is_file() && (meta.len() == 0 || read_json::<Uuid>(&owner).ok() == Some(id)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn owned_stage(root: &Path, id: Uuid) -> Result<PathBuf> {
+    let stage = staged(root, id)?;
+    if !stage_owned(&stage, id)? {
+        return Err(err("恢复暂存所有权无法确认，已保留恢复材料"));
+    }
+    Ok(stage)
 }
 
 fn clear_stages(root: &Path) -> Result<()> {
@@ -365,20 +428,29 @@ fn settle_steps(root: &Path, after: impl Fn(&str)) -> Result<Option<Phase>> {
     }
 
     if marker.phase == Phase::Prepared {
+        let stage = owned_stage(root, marker.staged)?;
         if let (Some(old), Some(expected)) = (marker.old, &marker.old_manifest) {
             let backup = safe_path(root, &format!("backups/manual/{old}"))?;
             if verify_snapshot(&backup)? != *expected {
                 return Err(err("恢复前保护快照校验失败"));
             }
             for file in FILES {
-                atomic_copy(&safe_path(&backup, file)?, &safe_path(root, file)?)?;
+                recovery_copy(
+                    &stage,
+                    &safe_path(&backup, file)?,
+                    &safe_path(root, file)?,
+                    || {
+                        if file == DATABASE {
+                            after("rollback-copy-pending");
+                        }
+                    },
+                )?;
                 if file == DATABASE {
                     after("rollback-database");
                 }
             }
             verify_files(root, expected)?;
         } else {
-            let stage = staged(root, marker.staged)?;
             if verify_snapshot(&stage)? != marker.target_manifest {
                 return Err(err("初始化恢复暂存无法校验，已保留恢复材料"));
             }
@@ -394,14 +466,14 @@ fn settle_steps(root: &Path, after: impl Fn(&str)) -> Result<Option<Phase>> {
             }
         }
     } else if verify_files(root, &marker.target_manifest).is_err() {
-        let stage = staged(root, marker.staged)?;
+        let stage = owned_stage(root, marker.staged)?;
         if verify_snapshot(&stage)? != marker.target_manifest {
             return Err(err("已提交的恢复副本及暂存快照无法确认"));
         }
-        if marker.old.is_none() {
-            check_untouched_target(root, &marker.target_manifest)?;
+        if identity(root).is_ok_and(|active| active.id != marker.target_manifest.workspace_id) {
+            return Err(err("恢复目标现在属于另一工作区，已保留原文件和恢复材料"));
         }
-        copy_managed(&stage, root)?;
+        copy_managed(&stage, &stage, root)?;
         verify_files(root, &marker.target_manifest)?;
     }
     remove_file(&path)?;
@@ -414,7 +486,7 @@ fn prepare_stage(root: &Path) -> Result<(Uuid, PathBuf)> {
     let id = Uuid::new_v4();
     let path = staged(root, id)?;
     fs::create_dir(&path)?;
-    write_json(&safe_path(&path, ".owner")?, &id)?;
+    File::create_new(safe_path(&path, OWNER)?)?.sync_all()?;
     Ok((id, path))
 }
 
@@ -430,6 +502,7 @@ fn publish_steps(
     after: impl Fn(&str),
 ) -> Result<()> {
     let path = safe_path(root, MARKER)?;
+    let stage = owned_stage(root, stage_id)?;
     let mut marker = Marker {
         phase: Phase::Prepared,
         staged: stage_id,
@@ -438,11 +511,19 @@ fn publish_steps(
         old_manifest: old,
     };
     after("before-prepared");
-    write_json(&path, &marker)?;
+    recovery_json(&stage, &path, &marker)?;
     let replacement = (|| {
-        let stage = staged(root, stage_id)?;
         for file in FILES {
-            atomic_copy(&safe_path(&stage, file)?, &safe_path(root, file)?)?;
+            recovery_copy(
+                &stage,
+                &safe_path(&stage, file)?,
+                &safe_path(root, file)?,
+                || {
+                    if file == DATABASE {
+                        after("replacement-copy-pending");
+                    }
+                },
+            )?;
             if file == DATABASE {
                 after("database-replaced");
             }
@@ -450,7 +531,7 @@ fn publish_steps(
         verify_files(root, &marker.target_manifest)?;
         after("before-committed");
         marker.phase = Phase::Committed;
-        write_json(&path, &marker)?;
+        recovery_json(&stage, &path, &marker)?;
         after("after-committed");
         Ok(())
     })();
@@ -473,9 +554,43 @@ fn require_empty(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn lock_empty_target(root: &Path) -> Result<(PathBuf, File)> {
+    // Plain nonempty directories can be rejected without leaving a lock behind.
+    // Candidate workspaces still settle recovery and check emptiness under lock.
+    if !root.join(LOCK).try_exists()? && !root.join(RECOVERY).try_exists()? {
+        require_empty(root)?;
+    }
+    root_lock(root)
+}
+
+fn protected_exchange_path(path: &Path, active: &Path) -> bool {
+    path.ancestors().skip(1).any(|root| {
+        let Ok(relative) = path.strip_prefix(root) else {
+            return false;
+        };
+        let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy()).collect();
+        let first = parts[0].as_ref();
+        let name = parts.join("/");
+        let reserved = FILES
+            .iter()
+            .chain([LOCK, MANIFEST].iter())
+            .any(|file| name.eq_ignore_ascii_case(file))
+            || first.eq_ignore_ascii_case(RECOVERY)
+            || first.eq_ignore_ascii_case("backups");
+        if !reserved {
+            return false;
+        }
+        root == active
+            || (root.join(DATABASE).is_file()
+                && [IDENTITY, LOCK, MANIFEST]
+                    .into_iter()
+                    .any(|marker| root.join(marker).exists()))
+    })
+}
+
 pub fn check_backup(source: PathBuf) -> Result<Value> {
     let source = fs::canonicalize(source)?;
-    let manifest = verify_snapshot(&source)?;
+    let manifest = verify_published_snapshot(&source)?;
     let identity = identity(&source)?;
     Ok(
         json!({ "name": identity.name, "createdAt": manifest.created_at,
@@ -483,16 +598,50 @@ pub fn check_backup(source: PathBuf) -> Result<Value> {
     )
 }
 
+fn verify_published_snapshot(source: &Path) -> Result<Manifest> {
+    if safe_path(source, OWNER)?.exists()
+        || source
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(".pending-"))
+    {
+        return Err(err("所选目录仍是暂存文件，无法作为完整备份使用"));
+    }
+    let manifest = verify_snapshot(source)?;
+    if manifest.kind == "initialize" {
+        return Err(err("所选目录不是已发布的备份"));
+    }
+    Ok(manifest)
+}
+
 impl Workspace {
     pub fn open(path: PathBuf) -> Result<Self> {
-        let (root, lock) = root_lock(&path)?;
+        let root = fs::canonicalize(path)?;
+        if ![IDENTITY, LOCK, RECOVERY]
+            .into_iter()
+            .any(|marker| root.join(marker).exists())
+        {
+            return Err(err("所选目录尚未初始化为 KnowAtlas 工作区"));
+        }
+        let (root, lock) = root_lock(&root)?;
         settle(&root)?;
         Self::load(root, lock)
     }
 
     pub fn create(path: PathBuf, name: &str) -> Result<Self> {
+        Self::initialize(path, name, None)
+    }
+
+    pub fn create_imported(
+        path: PathBuf,
+        name: &str,
+        patch: content::ContentPatch,
+    ) -> Result<Self> {
+        Self::initialize(path, name, Some(patch))
+    }
+
+    fn initialize(path: PathBuf, name: &str, patch: Option<content::ContentPatch>) -> Result<Self> {
         let name = content::name(name)?;
-        let (root, lock) = root_lock(&path)?;
+        let (root, lock) = lock_empty_target(&fs::canonicalize(path)?)?;
         settle(&root)?;
         require_empty(&root)?;
         let (stage_id, stage) = prepare_stage(&root)?;
@@ -505,21 +654,31 @@ impl Workspace {
             data_version: 1,
             created_at: Utc::now().to_rfc3339(),
         };
-        drop(content::create(&safe_path(&stage, DATABASE)?, identity.id)?);
-        write_json(&safe_path(&stage, IDENTITY)?, &identity)?;
+        let mut conn = content::create(&safe_path(&stage, DATABASE)?, identity.id)?;
+        if let Some(patch) = patch {
+            let revision = content::revision(&conn)?;
+            content::write(
+                &mut conn,
+                &mut content::Content::default(),
+                patch,
+                &revision,
+            )?;
+        }
+        drop(conn);
+        recovery_json(&stage, &safe_path(&stage, IDENTITY)?, &identity)?;
         for file in [SETTINGS, THEME, STATE] {
-            write_json(&safe_path(&stage, file)?, &json!({}))?;
+            recovery_json(&stage, &safe_path(&stage, file)?, &json!({}))?;
         }
         let manifest = fresh_manifest(&stage, identity.id, "initialize", Uuid::new_v4())?;
-        write_json(&safe_path(&stage, MANIFEST)?, &manifest)?;
+        recovery_json(&stage, &safe_path(&stage, MANIFEST)?, &manifest)?;
         publish(&root, stage_id, manifest, None)?;
         Self::load(root, lock)
     }
 
     pub fn standalone(path: PathBuf, source: PathBuf) -> Result<Self> {
         let source = fs::canonicalize(source)?;
-        let manifest = verify_snapshot(&source)?;
-        let (root, lock) = root_lock(&path)?;
+        let manifest = verify_published_snapshot(&source)?;
+        let root = fs::canonicalize(path)?;
         if root.starts_with(&source) || source.starts_with(&root) {
             return Err(err("请选择与源备份独立的目标目录"));
         }
@@ -534,11 +693,12 @@ impl Workspace {
                 return Err(err("目标不能位于原工作区内"));
             }
         }
+        let (root, lock) = lock_empty_target(&root)?;
         settle(&root)?;
         require_empty(&root)?;
         let (stage_id, stage) = prepare_stage(&root)?;
-        copy_managed(&source, &stage)?;
-        write_json(&safe_path(&stage, MANIFEST)?, &manifest)?;
+        copy_managed(&stage, &source, &stage)?;
+        recovery_json(&stage, &safe_path(&stage, MANIFEST)?, &manifest)?;
         verify_snapshot(&stage)?;
         publish(&root, stage_id, manifest, None)?;
         Self::load(root, lock)
@@ -557,11 +717,12 @@ impl Workspace {
         object(&root, SETTINGS)?;
         object(&root, THEME)?;
         safe_path(&root, STATE)?;
-        let revision = content::prepare_active(&database, identity.id)?;
+        let (revision, data) = content::prepare_active(&database, identity.id)?;
         let conn = content::open(&database)?;
         let covered = auto_covered(&root, identity.id, &revision).unwrap_or(false);
         Ok(Self {
             conn: Some(conn),
+            data,
             _lock: lock,
             root,
             token: Uuid::new_v4().to_string(),
@@ -588,7 +749,7 @@ impl Workspace {
             path: self.root.display().to_string(),
             identity: self.identity.clone(),
             token: self.token.clone(),
-            content: content::read(conn)?,
+            content: self.data.clone(),
             revision: content::revision(conn)?,
             theme: object(&self.root, THEME)?,
             settings: object(&self.root, SETTINGS)?,
@@ -597,12 +758,12 @@ impl Workspace {
         })
     }
 
-    pub fn save(&mut self, data: content::Content, expected: &str) -> Result<String> {
+    pub fn save(&mut self, patch: content::ContentPatch, expected: &str) -> Result<String> {
         let conn = self
             .conn
             .as_mut()
             .ok_or_else(|| err("请重新打开工作区，检查恢复事务"))?;
-        content::write(conn, data, expected)
+        content::write(conn, &mut self.data, patch, expected)
     }
 
     pub fn preferences(&mut self, kind: &str, data: Value) -> Result<()> {
@@ -619,6 +780,30 @@ impl Workspace {
             _ => return Err(err("未知配置类别")),
         };
         write_json(&safe_path(&self.root, path)?, &data)
+    }
+
+    pub fn export(&self, path: &Path, data: &[u8], overwrite: bool) -> Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| err("请选择导出位置"))?;
+        let file = path.file_name().ok_or_else(|| err("请输入导出文件名"))?;
+        if file.to_string_lossy().contains(':')
+            || !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            return Err(err("请选择 .json 导出文件"));
+        }
+        let destination = fs::canonicalize(parent)?.join(file);
+        if protected_exchange_path(&destination, &self.root)
+            || fs::canonicalize(&destination)
+                .is_ok_and(|existing| protected_exchange_path(&existing, &self.root))
+        {
+            return Err(err("请选择其他导出位置。工作区和备份的受管文件受保护"));
+        }
+        atomic_file(&destination, data, overwrite)
     }
 
     fn snapshot(&self, kind: &str) -> Result<(PathBuf, Manifest)> {
@@ -678,21 +863,22 @@ impl Workspace {
 
     fn restore(&mut self, source: PathBuf) -> Result<Value> {
         let source = fs::canonicalize(source)?;
-        let manifest = verify_snapshot(&source)?;
+        let manifest = verify_published_snapshot(&source)?;
         if manifest.workspace_id != self.identity.id {
             return Err(err("备份不属于当前工作区"));
         }
         let (_, protected) = self.snapshot("protected")?;
         let (stage_id, stage) = prepare_stage(&self.root)?;
-        copy_managed(&source, &stage)?;
-        write_json(&safe_path(&stage, MANIFEST)?, &manifest)?;
+        copy_managed(&stage, &source, &stage)?;
+        recovery_json(&stage, &safe_path(&stage, MANIFEST)?, &manifest)?;
         verify_snapshot(&stage)?;
         drop(self.conn.take());
         let result = publish(&self.root, stage_id, manifest, Some(protected));
         if !safe_path(&self.root, MARKER)?.exists() {
             let path = safe_path(&self.root, DATABASE)?;
-            content::verify(&path, self.identity.id)?;
+            let (_, data) = content::prepare_active(&path, self.identity.id)?;
             self.conn = Some(content::open(&path)?);
+            self.data = data;
         }
         result?;
         self.identity = identity(&self.root)?;

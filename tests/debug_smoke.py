@@ -71,7 +71,7 @@ def instrument(page):
     # File selections and explicit fault injection are substituted at the WebView edge.
     # Database, restore, backup and preferences use the unmodified Rust commands.
     page.evaluate("""() => {
-        window.kaTest = { picks: [], fail: '', delay: 0, completed: [], inflight: [] }
+        window.kaTest = { picks: [], nativePicks: [], fail: '', delay: 0, viewDelay: 0, completed: [], inflight: [] }
         const nativeFetch = window.fetch.bind(window)
         window.fetch = (url, options) => {
             const address = new URL(String(url), location.href)
@@ -93,12 +93,23 @@ def instrument(page):
                     return nativeFetch(url, options).then(response => new Promise(done =>
                         setTimeout(() => done(response), delay)))
                 }
+                if (command === 'save_preferences' && window.kaTest.viewDelay && JSON.parse(options.body).kind === 'view') {
+                    const delay = window.kaTest.viewDelay
+                    window.kaTest.viewDelay = 0
+                    return nativeFetch(url, options).then(response => new Promise(done =>
+                        setTimeout(() => done(response), delay)))
+                }
             }
             if (address.hostname !== 'ipc.localhost') return nativeFetch(url, options)
             const name = decodeURIComponent(address.pathname.slice(1))
             const operation = { name, started: performance.now() }
             window.kaTest.inflight.push(operation)
-            return nativeFetch(url, options).finally(() => {
+            return nativeFetch(url, options).then(response => {
+                if (name === 'pick' && response.headers.get('Tauri-Response') === 'ok') {
+                    void response.clone().json().then(path => window.kaTest.nativePicks.push(path))
+                }
+                return response
+            }).finally(() => {
                 window.kaTest.inflight = window.kaTest.inflight.filter(entry => entry !== operation)
                 window.kaTest.completed.push({ name, ms: Math.round(performance.now() - operation.started) })
             })

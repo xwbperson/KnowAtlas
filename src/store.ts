@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { descendants, indexContent, nodePath, type Content, type Direction, type Id, type Index, type Parent, type Target } from './model'
 import { validateTheme } from './exchange'
 import { light, type Theme } from './theme'
+import type { ContentChange, ContentPatch } from './changes'
 
 export interface Viewport { x: number; y: number; scale: number }
 export interface TreeView {
@@ -20,6 +21,7 @@ export interface View {
   right: number
   hideLeft: boolean
   hideRight: boolean
+  showMinimap: boolean
   trees: Record<Id, TreeView>
   window?: { x: number; y: number; width: number; height: number }
 }
@@ -46,7 +48,8 @@ export interface Backup {
   error?: string
 }
 
-export const defaultView: View = { folder: null, tree: null, openFolders: [], left: 246, right: 316, hideLeft: false, hideRight: false, trees: {} }
+export const defaultView: View = { folder: null, tree: null, openFolders: [], left: 246, right: 316,
+  hideLeft: false, hideRight: false, showMinimap: false, trees: {} }
 export const defaultSettings: Settings = { layout: 'right', expandDepth: 2, appearance: 'light' }
 export const layoutNames: Record<Direction, string> = { right: '向右', left: '向左', both: '双向', down: '向下' }
 
@@ -66,7 +69,7 @@ export function cleanView(raw: unknown, index: Index, fallback?: Index): View {
     folder, tree, openFolders: [...new Set(ids(raw.openFolders).filter(folders))],
     left: finite(raw.left) ? range(raw.left, 176, 420) : defaultView.left,
     right: finite(raw.right) ? range(raw.right, 240, 480) : defaultView.right,
-    hideLeft: raw.hideLeft === true, hideRight: raw.hideRight === true,
+    hideLeft: raw.hideLeft === true, hideRight: raw.hideRight === true, showMinimap: raw.showMinimap === true,
     trees: {},
   }
   if (object(raw.window)) {
@@ -133,29 +136,32 @@ export function cleanSession(incoming: Session): Session {
   return { ...incoming, settings, theme, warning, view: cleanView(incoming.view, index) }
 }
 
-export interface History { undo: Content[]; redo: Content[] }
-export function record(history: History, before: Content): History {
-  return { undo: [...history.undo.slice(-14), before], redo: [] }
+export interface History { undo: ContentChange[]; redo: ContentChange[] }
+export function record(history: History, change: ContentChange): History {
+  return { undo: [...history.undo.slice(-14), change], redo: [] }
 }
-export function nextHistory(history: History, content: Content, action: 'undo' | 'redo'): History {
+export function nextHistory(history: History, action: 'undo' | 'redo'): History {
+  const change = history[action].at(-1)
+  if (!change) return history
   return action === 'undo'
-    ? { undo: history.undo.slice(0, -1), redo: [...history.redo, content] }
-    : { undo: [...history.undo, content], redo: history.redo.slice(0, -1) }
+    ? { undo: history.undo.slice(0, -1), redo: [...history.redo, change] }
+    : { undo: [...history.undo, change], redo: history.redo.slice(0, -1) }
 }
 
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error)
 export const api = {
   pick: (kind: 'directory' | 'import' | 'export', suggested?: string) => invoke<string | null>('pick', { kind, suggested }),
-  session: (action: 'open' | 'create' | 'close' | 'standalone', path?: string, name?: string, source?: string) =>
-    invoke<Session | null>('session', { action, path, name, source }),
-  save: (session: Session, data: Content) => invoke<string>('save_content', { token: session.token, data, revision: session.revision }),
+  session: (action: 'open' | 'create' | 'close' | 'standalone', path?: string, name?: string, source?: string, patch?: ContentPatch) =>
+    invoke<Session | null>('session', { action, path, name, source, patch }),
+  save: (session: Session, patch: ContentPatch) => invoke<string>('save_content', { token: session.token, patch, revision: session.revision }),
   preferences: (session: Session, kind: 'view' | 'settings' | 'theme', data: unknown) =>
     invoke<void>('save_preferences', { token: session.token, kind, data }),
   backups: <T>(session: Session, kind: 'auto' | 'manual' | 'protected' | 'list' | 'restore', source?: string) =>
     invoke<T>('backups', { token: session.token, kind, source }),
-  checkBackup: (source: string) => invoke<{ name: string; createdAt: string; dataVersion: number }>('check_backup', { source }),
+  checkBackup: (source: string) => invoke<{ name: string; createdAt: string; dataVersion: number; workspaceId: Id }>('check_backup', { source }),
   read: (path: string) => invoke<string>('read_exchange', { path }),
-  write: (path: string, data: string, overwrite: boolean) => invoke<void>('write_exchange', { path, data, overwrite }),
+  write: (session: Session, path: string, data: string, overwrite: boolean) =>
+    invoke<void>('write_exchange', { token: session.token, path, data, overwrite }),
 }
 
 export type Focus = Target | null

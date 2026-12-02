@@ -90,7 +90,7 @@ def run(playwright, exe, base):
         search, branch, full = [], [], []
         formulas = page.locator(".map-frame .map-name .katex")
 
-        for _ in range(10):
+        for attempt in range(10):
             dialog_trigger = page.get_by_role("button", name="搜索知识")
             dialog_trigger.click()
             dialog = heading_dialog(page, "搜索知识")
@@ -121,6 +121,22 @@ def run(playwright, exe, base):
                 settle(page)
             full.append(timed(expand_all))
             formulas_full = formulas.count()
+            if attempt == 9:
+                toggle = page.get_by_role("button", name="小地图", exact=True)
+                surface = page.get_by_role("button", name="小地图导航")
+
+                def open_minimap():
+                    toggle.click()
+                    expect(surface).to_be_visible()
+                    expect(page.locator(".minimap header span")).to_have_text("2000 / 2000")
+                    settle(page)
+                result["minimap2000"] = report([timed(open_minimap)], 2000, formulas_full)
+                before = page.locator(".canvas-world").get_attribute("style")
+                surface.press("ArrowDown")
+                settle(page)
+                assert page.locator(".canvas-world").get_attribute("style") != before
+                surface.press("Home")
+                toggle.click()
             shrink_to_depth_two(page)
 
         result["search"] = report(search, 301, 1)
@@ -158,7 +174,13 @@ def run(playwright, exe, base):
             expect(page.locator(".toast")).to_contain_text("手动备份已完成")
         result["backup"] = report([timed(backup)], 301, 1)
         assert not requests and not errors, (requests, errors)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+    limits = {"open": 3000, "search": 1000, "expand500": 1500, "expand2000": 4000}
+    failed = [f"{name} trial {n}: {ms} ms > {limit} ms"
+              for name, limit in limits.items()
+              for n, ms in enumerate(result[name]["ms"], 1) if ms > limit]
+    if failed:
+        raise SystemExit("Debug performance thresholds exceeded\n" + "\n".join(failed))
 
 
 if __name__ == "__main__":
