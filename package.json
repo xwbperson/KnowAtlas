@@ -1,0 +1,32 @@
+{
+  "name": "knowatlas",
+  "private": true,
+  "version": "0.1.3",
+  "type": "module",
+  "scripts": {
+    "dev": "tauri dev",
+    "frontend": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "build:ui": "tsc --noEmit && vite build",
+    "build:debug": "tauri build --debug --no-bundle"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "katex": "0.16.27",
+    "lucide-react": "0.562.0",
+    "react": "19.2.3",
+    "react-dom": "19.2.3"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "@types/katex": "0.16.8",
+    "@types/node": "22.19.3",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "4.7.0",
+    "tsx": "4.21.0",
+    "typescript": "5.9.3",
+    "vite": "6.4.1"
+  }
+}
