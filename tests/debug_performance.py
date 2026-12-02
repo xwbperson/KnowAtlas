@@ -35,7 +35,7 @@ def shrink_to_depth_two(page):
     expect(page.locator(".map-frame .node-button")).to_have_count(301)
 
 
-def create_sample(playwright, exe, base, result):
+def create_sample(playwright, exe, base, result, mastery_filter):
     source, workspace = base / "large.json", base / "large"
     workspace.mkdir()
     generator = Path(__file__).resolve().parents[1] / "scripts" / "generate-fixture.mjs"
@@ -57,15 +57,24 @@ def create_sample(playwright, exe, base, result):
         result["largeImport"] = report([timed(seed)])
         page.locator('.directory-entry[title="性能样本 $f(x)$"]').click()
         expect(page.locator(".map-frame .node-button")).to_have_count(301)
+        if mastery_filter:
+            page.get_by_role("button", name="设置", exact=True).click()
+            settings = heading_dialog(page, "外观与布局")
+            settings.get_by_text("掌握程度展示", exact=True).click()
+            settings.get_by_label("展示模式", exact=True).select_option("level")
+            settings.get_by_role("button", name="应用设置", exact=True).click()
+            expect(page.locator('.map-frame [data-mastery-display="level"]')).to_have_count(301)
         result["environment"] = page.evaluate("() => ({pixelRatio: devicePixelRatio, screen: [screen.width,screen.height], window: [innerWidth,innerHeight], agent: navigator.userAgent})")
         menu(page, "关闭工作区")
         expect(page.get_by_role("heading", name="知识工作区")).to_be_visible()
     return workspace
 
 
-def run(playwright, exe, base):
-    result = {"build": "Debug", "samples": 10000}
-    workspace = create_sample(playwright, exe, base, result)
+def run(playwright, exe, base, mastery_filter):
+    display = "level" if mastery_filter else "dot"
+    result = {"build": "Debug", "samples": 10000,
+              "mastery": {"display": display, "filter": [2, 3] if mastery_filter else []}}
+    workspace = create_sample(playwright, exe, base, result, mastery_filter)
     cold = []
     for attempt in range(5):
         with start(playwright, exe, base / f"profile-cold-{attempt}") as page:
@@ -74,7 +83,7 @@ def run(playwright, exe, base):
 
             def reopen():
                 page.get_by_role("button", name="打开工作区").click()
-                expect(page.locator(".map-frame .node-button")).to_have_count(301)
+                expect(page.locator(f'.map-frame [data-mastery-display="{display}"]')).to_have_count(301)
                 settle(page)
             cold.append(timed(reopen))
             menu(page, "关闭工作区")
@@ -87,6 +96,15 @@ def run(playwright, exe, base):
         page.get_by_role("button", name="打开工作区").click()
         nodes = page.locator(".map-frame .node-button")
         expect(nodes).to_have_count(301)
+        if mastery_filter:
+            filter_button = page.get_by_role("button", name="掌握程度筛选", exact=True)
+            filter_button.click()
+            filters = page.get_by_role("group", name="筛选等级")
+            filters.get_by_role("checkbox", name="L2 · 基本理解").check()
+            filters.get_by_role("checkbox", name="L3 · 独立运用").check()
+            expect(filter_button).to_have_attribute("aria-description", "全树匹配 800 个知识节点")
+            filter_button.click()
+            expect(page.locator(".map-frame [data-filter=match]")).not_to_have_count(0)
         search, branch, full = [], [], []
         formulas = page.locator(".map-frame .map-name .katex")
 
@@ -186,7 +204,8 @@ def run(playwright, exe, base):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, default=Path("src-tauri/target/debug/knowatlas.exe"))
+    parser.add_argument("--mastery-filter", action="store_true", help="show level badges and filter for L2 or L3")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="KnowAtlas-Perf-", ignore_cleanup_errors=True) as directory:
         with sync_playwright() as playwright:
-            run(playwright, args.exe.resolve(strict=True), Path(directory))
+            run(playwright, args.exe.resolve(strict=True), Path(directory), args.mastery_filter)

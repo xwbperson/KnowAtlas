@@ -17,6 +17,7 @@ const node = (name, children = []) => {
       ? '性能检索标记 · 用更长的中文说明验证浏览、搜索和渲染。'.repeat(8) + '\n$$f(x)=\\sum_{k=1}^{n} k^2$$'
       : '用中文记录要点。公式示例 $x^2+y^2=z^2$。',
     tags: [serial % 2 === 0 ? '基础' : '应用', '主题' + serial % 7],
+    mastery: serial % 5 || null,
     children,
   }
 }

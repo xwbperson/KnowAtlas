@@ -18,7 +18,8 @@ type Draft = { id: Id; stamp: number } & (
   { kind: TextField; value: string } | { kind: 'tags'; value: string[] }
 )
 type SaveState = { kind: 'saved' | 'pending' | 'saving' | 'failed'; error?: string }
-type RunOptions = { draft?: boolean; indicator?: boolean; whenBusy?: 'navigate' | 'close' }
+type RunOptions = { draft?: boolean; indicator?: boolean; whenBusy?: 'navigate' | 'close' | 'edit' }
+type PendingRun = { task: () => Promise<void> | void; options: RunOptions; token: string | undefined }
 const blankHistory = (): History => ({ undo: [], redo: [] })
 type Snapshot = { current: Session | null; history: History }
 
@@ -34,7 +35,8 @@ export function useController() {
   const [backupNotice, setBackupNotice] = useState('')
   const [draftVersion, redrawDrafts] = useState(0)
   const active = useRef(false)
-  const deferred = useRef<{ task: () => Promise<void> | void; options: RunOptions; token: string | undefined } | undefined>(undefined)
+  const deferred = useRef<PendingRun | undefined>(undefined)
+  const queuedEdits = useRef<PendingRun[]>([])
   const drafts = useRef(new Map<string, Draft>())
   const composing = useRef(new Set<string>())
   const version = useRef(0)
@@ -62,6 +64,7 @@ export function useController() {
   function install(incoming: Session | null, history = blankHistory()) {
     clearTimeout(draftTimer.current)
     clearTimeout(viewTimer.current)
+    queuedEdits.current = []
     drafts.current.clear()
     composing.current.clear()
     pendingSince.current = 0
@@ -276,8 +279,12 @@ export function useController() {
 
   async function run(task: () => Promise<void> | void, options: RunOptions = {}) {
     if (active.current) {
-      if (options.whenBusy && (options.whenBusy === 'close' || deferred.current?.options.whenBusy !== 'close')) {
-        deferred.current = { task, options, token: state.current.current?.token }
+      const pending = { task, options, token: state.current.current?.token }
+      const closing = deferred.current?.options.whenBusy === 'close'
+      if (options.whenBusy === 'edit') {
+        if (!closing) queuedEdits.current.push(pending)
+      } else if (options.whenBusy === 'close' || (options.whenBusy === 'navigate' && !closing)) {
+        deferred.current = pending
       }
       return
     }
@@ -292,8 +299,11 @@ export function useController() {
     finally {
       active.current = false
       if (options.indicator) setBusy(false)
-      const pending = deferred.current
-      deferred.current = undefined
+      if (!completed) queuedEdits.current = []
+      // Preserve the order of discrete edits before a deferred navigation or close.
+      const edit = queuedEdits.current.shift()
+      const pending = edit ?? deferred.current
+      if (!edit) deferred.current = undefined
       if (completed && pending && (pending.options.whenBusy === 'close' || pending.token === state.current.current?.token)) {
         void run(pending.task, pending.options)
       } else if ([...drafts.current.values()].some(draft => draft.kind === 'description')) schedule()
@@ -325,7 +335,8 @@ export function useController() {
     return () => { ready = false; clearTimeout(first); clearInterval(cycle) }
   }, [screen.current?.token])
 
-  const saveState: SaveState = writingContent ? { kind: 'saving' } : save
+  const saveState: SaveState = writingContent ? { kind: 'saving' }
+    : queuedEdits.current.length && save.kind === 'saved' ? { kind: 'pending' } : save
   return { screen, state, busy, dialog, save: saveState, notice, viewNotice, backupNotice, notify, ask, install, view, flushView,
     command, undo, protectDraft, run, settings, updateDraft, getDraft, getTags, updateTag, discard, compose, flushDrafts }
 }

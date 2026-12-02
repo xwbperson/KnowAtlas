@@ -103,11 +103,16 @@ export default function App() {
 
   useEffect(() => {
     const request = pendingPosition.current
-    if (request && request.id === selectedTree?.selected && canvas.current) {
+    if (!request || request.id !== selectedTree?.selected) return
+    // A newly mounted canvas measures its nodes and viewport before the next frame.
+    const frame = requestAnimationFrame(() => {
+      const surface = canvas.current
+      if (!surface || pendingPosition.current !== request) return
       pendingPosition.current = undefined
-      canvas.current[request.mode](request.id)
-      canvas.current.focus(request.id)
-    }
+      surface[request.mode](request.id)
+      surface.focus(request.id)
+    })
+    return () => cancelAnimationFrame(frame)
   }, [selectedTree])
 
   function pickDirectory(id: Parent) {
@@ -189,7 +194,7 @@ export default function App() {
         await ctl.ask({ title: '无法保存掌握程度', body: <p>将节点设为「{level.label}」失败。{message(error)}</p>,
           confirm: '重试保存', apply: save })
       }
-    })
+    }, { whenBusy: 'edit' })
   }
 
   function deleteTarget(target: Target) {

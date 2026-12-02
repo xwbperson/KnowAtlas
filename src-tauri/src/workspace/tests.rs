@@ -290,6 +290,20 @@ fn validates_database_changes_before_commit() {
         workspace.session().unwrap().content.nodes[0].parent_id,
         None
     );
+    for value in [0, 5] {
+        let mut invalid = before.content.nodes[0].clone();
+        invalid.mastery = Some(value);
+        let patch = content::ContentPatch {
+            items: vec![],
+            nodes: vec![invalid],
+            remove_items: vec![],
+            remove_nodes: vec![],
+        };
+        assert!(workspace.save(patch, &before.revision).is_err());
+        let unchanged = workspace.session().unwrap();
+        assert_eq!(unchanged.revision, before.revision);
+        assert_eq!(unchanged.content.nodes[0].mastery, Some(3));
+    }
 }
 
 #[test]

@@ -67,7 +67,7 @@ kbd { padding: 2px 4px; border: 1px solid var(--line); border-radius: 4px; color
 .directory-row:hover, .directory-root:hover { background: var(--faint); }
 .directory-row.current, .directory-root.current { background: var(--active); color: var(--ink); }
 .directory-entry { flex: 1; padding: 5px 6px 5px 0; min-height: 34px; }
-.directory-entry span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.directory-entry > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .directory-row.current .directory-entry, .directory-root.current { color: var(--ink); font-weight: 600; }
 .chevron-spacer, .directory-chevron { width: 19px; }
 .directory-chevron svg { width: 13px; height: 13px; }
@@ -75,9 +75,11 @@ kbd { padding: 2px 4px; border: 1px solid var(--line); border-radius: 4px; color
 .directory-row[data-drop=before] { box-shadow: inset 0 2px var(--focus); }
 .directory-row[data-drop=invalid], .directory-root[data-drop=invalid] { cursor: no-drop; outline: 1px solid var(--danger); }
 .breadcrumbs { display: flex; gap: 1px; align-items: center; overflow: hidden; min-width: 0; color: var(--muted); font-size: 13px; }
-.breadcrumbs span { display: flex; align-items: center; gap: 1px; overflow: hidden; min-width: 16px; flex: 0 1 auto; }
+.breadcrumbs > span { display: flex; align-items: center; gap: 1px; overflow: hidden; min-width: 16px; flex: 0 1 auto; }
 .breadcrumbs button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.breadcrumbs span:last-child button { font-weight: 600; color: var(--ink); }
+.breadcrumbs > span > button { display: block; min-width: 0; }
+.breadcrumbs > span:last-child > button { font-weight: 600; color: var(--ink); }
+.breadcrumbs .formula-inline { display: inline; overflow: visible; vertical-align: baseline; }
 .text-button { display: inline-flex; align-items: center; gap: 6px; border-radius: 5px; padding: 4px 6px; color: var(--accent); text-align: left; }
 
 .map-frame { flex: 1; min-height: 0; position: relative; container-type: inline-size; }
