@@ -3,13 +3,46 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { exportExchange, importContent, parseExchange, prepareImport, strictJson, validateTheme } from '../src/exchange'
 import { layout, visibleNodes } from '../src/layout'
-import { addItem, addNode, copyInto, indexContent, move, nameOf, remove, rename, type Content } from '../src/model'
+import { countMastery, matchMastery } from '../src/mastery'
+import { addItem, addNode, copyInto, editMastery, indexContent, move, nameOf, remove, rename, type Content } from '../src/model'
 import { branchCollapse, cleanView, defaultView, nextHistory, record, type History } from '../src/store'
 import { light } from '../src/theme'
 import { applyContentPatch, contentPatch, diffContent } from '../src/changes'
 
 const empty = (): Content => ({ items: [], nodes: [] })
 const wrapped = (kind: string, payload: unknown) => JSON.stringify({ format: 'KnowAtlas', formatVersion: 1, kind, payload })
+
+test('mastery is independent per node and survives copying and JSON exchange', () => {
+  const data = empty()
+  const index = indexContent(data)
+  const input = parseExchange(wrapped('tree', { root: { name: '主题', mastery: 4,
+    children: [{ name: '分支', children: [{ name: '叶节点', mastery: 3 }] }] } }))
+  assert(input.kind === 'tree')
+  const plan = prepareImport(input, index, null, null)
+  const [tree] = importContent(data, index, plan.target, plan.roots, [{ name: '主题', skip: false }])
+  const [root, branch, leaf] = data.nodes
+  assert.equal(branch.mastery, null)
+  assert.equal(editMastery(index, branch.id, null), false)
+  assert.deepEqual(countMastery(data.nodes), [1, 0, 0, 1, 0])
+  assert.deepEqual(matchMastery(index, tree.id, [3])?.ancestors, new Set([branch.id, root.id]))
+  const before = structuredClone(data)
+  assert.equal(editMastery(index, branch.id, 2), true)
+  assert.equal(contentPatch(diffContent(before, data), 'before').nodes[0].mastery, null)
+  const copy = copyInto(data, index, indexContent(structuredClone(data)), { type: 'node', id: branch.id }, root.id, '副本')
+  assert.equal(index.nodes.get(copy.id)?.mastery, 2)
+  assert.equal(index.children.get(copy.id)?.[0].mastery, leaf.mastery)
+  const exported = parseExchange(exportExchange('tree', index, '工作区', tree.id, light))
+  assert(exported.kind === 'tree')
+  assert.equal(exported.payload.root.children[0].children[0].mastery, 3)
+  const missing = parseExchange(wrapped('subtree', { name: '未评估', mastery: null }))
+  assert(missing.kind === 'subtree' && missing.payload.mastery === null)
+  for (const value of [0, 5, -1, 2.5, '3', true, [], {}]) {
+    assert.throws(() => parseExchange(wrapped('subtree', { name: '无效', mastery: value })), /payload\.mastery/)
+  }
+  const theme = validateTheme({ name: '配色', mastery: { display: 'border', colors: { l3: '#009966' } } })
+  assert.deepEqual(theme.mastery, { display: 'border', colors: { ...light.mastery.colors, l3: '#009966' } })
+  assert.throws(() => validateTheme({ name: '错误', mastery: { colors: null } }), /payload\.mastery\.colors/)
+})
 
 test('names, roots, mixed order and cross-tree edits retain the documented relationships', () => {
   const data = empty()

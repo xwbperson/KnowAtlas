@@ -248,7 +248,7 @@ fn checksum(path: &Path) -> Result<String> {
 fn identity(root: &Path) -> Result<Identity> {
     let id: Identity = read_json(&safe_path(root, IDENTITY)?)
         .map_err(|e| err(format!("无法读取工作区标识。{e}")))?;
-    if id.data_version != 1 {
+    if id.data_version != content::DATA_VERSION {
         return Err(err(format!("工作区数据版本 {} 不兼容", id.data_version)));
     }
     if content::name(&id.name)? != id.name {
@@ -264,7 +264,7 @@ fn verify_snapshot(root: &Path) -> Result<Manifest> {
 }
 
 fn verify_files(root: &Path, manifest: &Manifest) -> Result<()> {
-    if manifest.data_version != 1
+    if manifest.data_version != content::DATA_VERSION
         || manifest.files.len() != FILES.len()
         || !matches!(
             manifest.kind.as_str(),
@@ -302,7 +302,7 @@ fn fresh_manifest(root: &Path, id: Uuid, kind: &str, snapshot_id: Uuid) -> Resul
     Ok(Manifest {
         snapshot_id,
         workspace_id: id,
-        data_version: 1,
+        data_version: content::DATA_VERSION,
         revision: content::verify(&safe_path(root, DATABASE)?, id)?,
         created_at: Utc::now().to_rfc3339(),
         kind: kind.into(),
@@ -651,7 +651,7 @@ impl Workspace {
         let identity = Identity {
             id: Uuid::new_v4(),
             name,
-            data_version: 1,
+            data_version: content::DATA_VERSION,
             created_at: Utc::now().to_rfc3339(),
         };
         let mut conn = content::create(&safe_path(&stage, DATABASE)?, identity.id)?;

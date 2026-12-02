@@ -1,3 +1,5 @@
+import { isMastery, type Mastery } from './mastery'
+
 export type Kind = 'folder' | 'tree'
 export type Direction = 'right' | 'left' | 'both' | 'down'
 export type Id = string
@@ -21,6 +23,7 @@ export interface Node extends RecordBase {
   treeId: Id
   description: string
   tags: string[]
+  mastery: Mastery
 }
 
 export interface Content {
@@ -171,7 +174,7 @@ export function addItem(data: Content, index: Index, kind: Kind, parentId: Paren
   addName(index.directoryNames, parentId, key)
   data.items.push(item)
   if (kind === 'tree') {
-    const root: Node = { ...base(item.name, null, 0), treeId: item.id, description: '', tags: [] }
+    const root: Node = { ...base(item.name, null, 0), treeId: item.id, description: '', tags: [], mastery: null }
     item.rootId = root.id
     data.nodes.push(root)
     index.nodes.set(root.id, root)
@@ -182,7 +185,7 @@ export function addItem(data: Content, index: Index, kind: Kind, parentId: Paren
 
 export function addNode(data: Content, index: Index, parentId: Id, value: string, after?: Parent): Node {
   const parent = requireNode(index, parentId)
-  const node: Node = { ...base(value, parentId, 0), treeId: parent.treeId, description: '', tags: [] }
+  const node: Node = { ...base(value, parentId, 0), treeId: parent.treeId, description: '', tags: [], mastery: null }
   const siblings = index.children.get(parentId) ?? []
   if (index.childNames.get(parentId)?.has(node.name)) throw new Error('该位置已有同名对象「' + node.name + '」')
   sequence(siblings, node, after)
@@ -230,6 +233,15 @@ export function editTags(index: Index, id: Id, tags: string[]) {
   if (new Set(normalized).size !== normalized.length) throw new Error('节点中存在同名标签')
   if (node.tags.length === normalized.length && node.tags.every((label, i) => label === normalized[i])) return false
   node.tags = normalized
+  touch(node)
+  return true
+}
+
+export function editMastery(index: Index, id: Id, value: Mastery) {
+  const node = requireNode(index, id)
+  if (!isMastery(value)) throw new Error('掌握程度须为未评估或 L1–L4')
+  if (node.mastery === value) return false
+  node.mastery = value
   touch(node)
   return true
 }
@@ -331,6 +343,7 @@ function copyBranch(data: Content, index: Index, source: Index, root: Node, copy
     const [from, to] = pending.pop()!
     to.description = from.description
     to.tags = [...from.tags]
+    to.mastery = from.mastery
     for (const child of source.children.get(from.id) ?? []) {
       pending.push([child, addNode(data, index, to.id, child.name)])
     }

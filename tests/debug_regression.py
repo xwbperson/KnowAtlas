@@ -421,6 +421,85 @@ def check_display(page, base):
     print("WebView composition, desktop controls at 100/150/200% render scales and corrupt-view reopen passed", flush=True)
 
 
+def check_mastery(page, base):
+    folder = base / "mastery"
+    seed(page, folder)
+    picker = page.locator(".mastery-picker")
+    summary = picker.locator("summary")
+    expect(summary).to_contain_text("未评估")
+
+    node(page, "母树").click(button="right")
+    page.get_by_role("menuitem", name="掌握程度", exact=True).press("ArrowRight")
+    page.get_by_role("menuitemradio", name="L4 · 熟练掌握", exact=True).click()
+    expect(summary).to_contain_text("L4")
+    node(page, "分支").click()
+    expect(summary).to_contain_text("未评估")
+    summary.click()
+    picker.get_by_role("button", name="L2 · 基本理解").click()
+    expect(summary).to_contain_text("L2")
+    node(page, "后代").click()
+    page.keyboard.press("Alt+3")
+    expect(summary).to_contain_text("L3")
+    undo(page)
+    expect(summary).to_contain_text("未评估")
+    redo_button(page).click()
+    expect(summary).to_contain_text("L3")
+
+    page.evaluate("window.kaTest.fail='等级写入测试失败'")
+    node(page, "后代").focus()
+    page.keyboard.press("Alt+4")
+    failure = heading_dialog(page, "无法保存掌握程度")
+    expect(failure).to_contain_text("等级写入测试失败")
+    assert content(folder)[1]["后代"]["mastery"] == 3
+    failure.get_by_role("button", name="取消", exact=True).click()
+    page.evaluate("window.kaTest.fail=''")
+
+    page.get_by_role("button", name="折叠 分支", exact=True).click()
+    filter_button = page.get_by_role("button", name="掌握程度筛选", exact=True)
+    filter_button.click()
+    filters = page.get_by_role("group", name="筛选等级")
+    filters.get_by_role("checkbox", name="L3 · 独立运用").check()
+    expect(filter_button).to_have_attribute("aria-description", "全树匹配 1 个知识节点")
+    expect(page.get_by_role("button", name="展开 分支")).to_have_attribute("data-hidden-match", "true")
+    filters.get_by_role("checkbox", name="L2 · 基本理解").check()
+    expect(filter_button).to_have_attribute("aria-description", "全树匹配 2 个知识节点")
+    filter_button.click()
+    expect(node(page, "同级")).to_be_visible()
+
+    page.get_by_role("button", name="概览", exact=True).click()
+    overview = heading_dialog(page, "知识概览")
+    overview.get_by_role("combobox", name="掌握程度统计范围").select_option("tree")
+    counts = overview.locator(".mastery-table tbody tr")
+    expect(counts.nth(3).locator("td").first).to_have_text("1")
+    expect(counts.nth(4).locator("td").first).to_have_text("0")
+    overview.get_by_role("button", name="关闭", exact=True).last.click()
+
+    page.get_by_role("button", name="设置", exact=True).click()
+    settings = heading_dialog(page, "外观与布局")
+    settings.get_by_text("掌握程度展示", exact=True).click()
+    settings.get_by_label("展示模式", exact=True).select_option("level")
+    expect(settings.locator(".canvas-mastery")).to_have_count(5)
+    settings.get_by_role("button", name="应用设置", exact=True).click()
+    expect(node(page, "分支").locator(".canvas-mastery")).to_have_text("L2")
+
+    output = base / "exported.json"
+    prepare_picks(page, output)
+    menu(page, "导出整个知识库")
+    expect(page.locator(".toast")).to_contain_text("JSON 已导出")
+    exported = json.loads(output.read_text(encoding="utf-8"))["payload"]["items"][0]["value"]["root"]
+    assert exported["mastery"] == 4 and exported["children"][1]["mastery"] is None
+    assert exported["children"][0]["children"][0]["mastery"] == 3
+
+    menu(page, "关闭工作区")
+    expect(page.get_by_role("heading", name="知识工作区")).to_be_visible()
+    prepare_picks(page, folder)
+    page.get_by_role("button", name="打开工作区", exact=True).click()
+    expect(filter_button).to_have_attribute("aria-description", "当前显示全部等级")
+    expect(node(page, "分支").locator(".canvas-mastery")).to_have_text("L2")
+    assert content(folder)[1]["后代"]["mastery"] == 3
+    print("Mastery defaults, three editors, rollback, history, filtering, statistics, theme, export and reopen passed", flush=True)
+
+
 def navigation_fixture(page, folder):
     folder.mkdir()
     tree = {"name": "图论", "children": [
@@ -636,7 +715,7 @@ def check_persistence(page, base):
 
 CASES = {
     "native": check_native, "edits": check_edits, "exchange": check_exchange,
-    "display": check_display, "persistence": check_persistence, "navigation": check_navigation,
+    "display": check_display, "persistence": check_persistence, "navigation": check_navigation, "mastery": check_mastery,
 }
 
 

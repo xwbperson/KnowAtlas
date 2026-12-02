@@ -8,13 +8,16 @@ import { useController } from './controller'
 import { BackupList, ImportPanel, Modal, NameInput, PopupMenu, Startup, ThemePanel, type MenuEntry } from './dialogs'
 import { exportExchange, importContent, parseExchange, prepareImport, type Exchange } from './exchange'
 import { MathText } from './formula'
-import { addItem, addNode, copyInto, descendants, directoryPath, indexContent, move, nameOf, nodePath, removal, remove, rename,
+import { masteryLevel, masteryLevels, type Mastery } from './mastery'
+import { MasterySwatch } from './MasteryControls'
+import { addItem, addNode, copyInto, descendants, directoryPath, editMastery, indexContent, move, nameOf, nodePath, removal, remove, rename,
   type Clip, type Id, type Index, type Item, type Kind, type Parent, type Target } from './model'
 import { Directory, FolderPage, Inspector, Overview, SearchPanel } from './panels'
-import { api, branchCollapse, collapseAt, initialTree, record, type Backup, type History, type Session, type TreeView } from './store'
+import { api, branchCollapse, collapseAt, initialTree, message, record, type Backup, type History, type Session, type TreeView } from './store'
 import { contentPatch, diffContent } from './changes'
 
 const emptyIndex = indexContent({ items: [], nodes: [] })
+const unfiltered: readonly Mastery[] = []
 const textField = (form: FormData, key = 'name') => String(form.get(key) ?? '')
 const nextPaint = () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
 
@@ -30,6 +33,7 @@ export default function App() {
   const [menu, setMenu] = useState<{ entries: MenuEntry[]; x: number; y: number }>()
   const [clip, setClip] = useState<Clip>()
   const [unselected, setUnselected] = useState(false)
+  const [masteryFilters, setMasteryFilters] = useState<Record<Id, Mastery[]>>({})
   const [focus, setFocus] = useState<'canvas' | 'directory'>('canvas')
   const canvas = useRef<CanvasActions>(null)
   const pendingPosition = useRef<{ id: Id; mode: 'center' | 'reveal' } | undefined>(undefined)
@@ -53,6 +57,7 @@ export default function App() {
       ctl.install(value, history)
       setClip(undefined)
       setUnselected(false)
+      setMasteryFilters({})
     }
   }
 
@@ -171,6 +176,19 @@ export default function App() {
       if (target.type === 'node') showNode(target.id)
       await nameDialog('重命名', object.name, async value => { await ctl.command((_data, fresh) => rename(fresh, target, value)) })
       if (target.type === 'node') requestAnimationFrame(() => canvas.current?.focus())
+    })
+  }
+
+  function changeMastery(id: Id, value: Mastery) {
+    void ctl.run(async () => {
+      const save = async () => { await ctl.command((_data, fresh) => editMastery(fresh, id, value)) }
+      try {
+        await save()
+      } catch (error) {
+        const level = masteryLevel(value)
+        await ctl.ask({ title: '无法保存掌握程度', body: <p>将节点设为「{level.label}」失败。{message(error)}</p>,
+          confirm: '重试保存', apply: save })
+      }
     })
   }
 
@@ -457,7 +475,13 @@ export default function App() {
   function overview() {
     void ctl.run(async () => {
       let selected: Parent | undefined
-      await ctl.ask({ title: '知识概览', cancel: '关闭', body: <Overview index={getIndex()} go={id => {
+      const value = current()
+      const latest = getIndex(value)
+      const currentTree = value.view.tree
+      const currentNode = currentTree && !unselected
+        ? value.view.trees[currentTree]?.selected ?? latest.items.get(currentTree)?.rootId ?? undefined : undefined
+      await ctl.ask({ title: '知识概览', cancel: '关闭', body: <Overview index={latest} colors={value.theme.mastery.colors}
+        tree={currentTree} node={currentNode} go={id => {
         selected = id
         document.querySelector<HTMLFormElement>('dialog[open] form')?.requestSubmit()
       }} /> })
@@ -527,6 +551,11 @@ export default function App() {
       { text: '添加子节点', run: () => createNode(hit.id), shortcut: 'Tab', icon: <Plus /> },
       ...(hit.parentId ? [{ text: '添加同级节点', run: () => createNode(hit.id, true), shortcut: 'Enter' }] : []),
       { text: '重命名', run: () => renameTarget(target), shortcut: 'F2' },
+      { text: '掌握程度', children: masteryLevels.map(level => ({
+        text: level.mark + ' · ' + level.label, title: level.help, checked: hit.mastery === level.value,
+        icon: <MasterySwatch color={session!.theme.mastery.colors[level.key]} />, shortcut: 'Alt+' + (level.value ?? 0),
+        run: () => changeMastery(hit.id, level.value),
+      })) },
       { text: settings?.collapsed.includes(hit.id) ? '展开' : '折叠', run: () => toggleBranch(hit.id), disabled: !index.children.has(hit.id) },
       { text: '展开整个分支', run: () => toggleBranch(hit.id, false), disabled: !index.children.has(hit.id) },
       { text: '折叠整个分支', run: () => toggleBranch(hit.id, true), disabled: !index.children.has(hit.id) },
@@ -588,8 +617,9 @@ export default function App() {
 
   shortcuts.current = event => {
     if (!session || ctl.dialog || menu || event.isComposing || event.keyCode === 229) return
-    const text = (event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')
-    const targetFocus = (event.target as HTMLElement)?.closest<HTMLElement>('[data-focus]')?.dataset.focus ?? focus
+    const element = event.target instanceof Element ? event.target : null
+    const text = element?.closest('input,textarea,select,[contenteditable]')
+    const targetFocus = element?.closest<HTMLElement>('[data-focus]')?.dataset.focus ?? focus
     const canvasFocus = targetFocus === 'canvas'
     const selected: Target | null = canvasFocus ? node && !unselected ? { type: 'node', id: node.id } : null
       : tree ? { type: 'tree', id: tree.id } : folder ? { type: 'folder', id: folder } : null
@@ -599,13 +629,19 @@ export default function App() {
     if (event.ctrlKey && lower === 'f') action = search
     else if (event.ctrlKey && lower === 's') action = () => void ctl.run(ctl.flushView)
     else if (text) return
+    else if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && /^Digit[0-4]$/.test(event.code)) {
+      if (node && !unselected && element?.closest('.canvas') && !element.closest('.canvas-controls')) {
+        const value = masteryLevels[Number(event.code.at(-1))].value
+        action = () => { if (!event.repeat) changeMastery(node.id, value) }
+      }
+    }
     else if (event.ctrlKey && (lower === 'z' || lower === 'y')) action = () => void ctl.run(() => ctl.undo(lower === 'y' || event.shiftKey ? 'redo' : 'undo'))
     else if (event.ctrlKey && (lower === 'c' || lower === 'x') && selected) action = () => copy(selected, lower === 'c' ? 'copy' : 'cut')
     else if (event.ctrlKey && lower === 'v') action = () => paste(canvasFocus ? node?.id ?? tree?.rootId ?? null : folder, canvasFocus ? 'node' : 'directory')
     else if (event.ctrlKey && key === '0' && tree) action = () => canvas.current?.reset()
     else if (key === 'F2' && selected) action = () => renameTarget(selected)
     else if (key === 'Delete' && selected && (selected.type !== 'node' || node?.parentId)) action = () => deleteTarget(selected)
-    else if (canvasFocus && (event.target as HTMLElement)?.closest('.canvas') && !(event.target as HTMLElement)?.closest('.canvas-controls,.node-fold')) {
+    else if (canvasFocus && element?.closest('.canvas') && !element.closest('.canvas-controls,.node-fold')) {
       if (!node || unselected) {
         if (key.startsWith('Arrow') && tree?.rootId) action = () => pickNode(tree.rootId, true)
       }
@@ -704,19 +740,22 @@ export default function App() {
           {tree?.rootId && selectedTree ? <div className="map-frame">
             <Canvas key={tree.id} ref={canvas} index={index} root={tree.rootId} view={unselected ? { ...selectedTree, selected: '' } : selectedTree}
               theme={session.theme} update={partial => updateTree(tree.id, partial)} select={pickNode}
+              masteryFilter={{ values: masteryFilters[tree.id] ?? unfiltered,
+                change: values => setMasteryFilters(filters => ({ ...filters, [tree.id]: values })) }}
               minimap={{ shown: browser.showMinimap, toggle: () => ctl.view(view => ({ ...view, showMinimap: !view.showMinimap })) }}
               rename={id => renameTarget({ type: 'node', id })} toggle={toggleBranch} context={canvasMenu}
               drop={(id, parent, after) => moveDirect({ type: 'node', id }, parent, after)} note={ctl.notify} />
             {!treeCount && <div className="root-hint"><button className="text-button" onClick={() => createNode(tree.rootId!)}><Plus size={15} /> 添加首个子节点</button><kbd>Tab</kbd></div>}
           </div> : <FolderPage index={index} id={folder} name={folder ? index.items.get(folder)?.name ?? session.identity.name : session.identity.name}
-            pick={pickDirectory} create={kind => createItem(kind)} />}
+            colors={session.theme.mastery.colors} pick={pickDirectory} create={kind => createItem(kind)} />}
         </main>
         {!browser.hideRight && <aside className="right-pane" style={{ width: browser.right }}>
           <div className="pane-resize left-edge" onPointerDown={event => sidebarResize(event, 'right')} />
           <header className="pane-head"><h2>节点属性</h2>
             <button className="icon" title="折叠节点属性" aria-label="折叠节点属性" onClick={() => ctl.view(view => ({ ...view, hideRight: true }))}><PanelRight /></button>
           </header>
-          <Inspector node={unselected ? undefined : node} selection={unselected ? null : node?.id ?? null} index={index} controller={ctl} />
+          <Inspector node={unselected ? undefined : node} selection={unselected ? null : node?.id ?? null}
+            index={index} controller={ctl} colors={session.theme.mastery.colors} changeMastery={changeMastery} />
         </aside>}
       </div>
       <footer className="status-bar">

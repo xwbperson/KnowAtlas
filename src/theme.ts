@@ -1,3 +1,8 @@
+import { masteryLevels, type MasteryKey } from './mastery'
+
+export const masteryDisplays = { dot: '色点标记', border: '边框着色', level: '等级标记', none: '不显示' }
+export type MasteryDisplay = keyof typeof masteryDisplays
+
 export const light = {
   name: '浅色',
   canvas: { background: '#FFFFFF', pattern: 'dots', patternColor: '#E2E8F0', patternSpacing: 20 },
@@ -6,18 +11,27 @@ export const light = {
   node: { fill: '#F1F5F9', textColor: '#1E293B', borderColor: '#94A3B8', borderWidth: 1, radius: 6, fontSize: 14, fontWeight: 400 },
   edge: { color: '#94A3B8', width: 1.5, type: 'curve' },
   layout: { layerGap: 52, siblingGap: 16, paddingX: 12, paddingY: 8, maxNodeWidth: 260 },
+  mastery: {
+    display: 'dot' as MasteryDisplay,
+    colors: { unassessed: '#9CA3AF', l1: '#D97706', l2: '#3B82F6', l3: '#16A34A', l4: '#8B5CF6' } satisfies Record<MasteryKey, string>,
+  },
 }
 
 export type Theme = typeof light
 
-export function canvasFocusColor(background: string) {
+export function luminance(color: string) {
   const linear = [1, 3, 5].map(start => {
-    const channel = parseInt(background.slice(start, start + 2), 16) / 255
+    const channel = parseInt(color.slice(start, start + 2), 16) / 255
     return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4
   })
-  const luminance = .2126 * linear[0] + .7152 * linear[1] + .0722 * linear[2]
-  return luminance > .235 ? '#104227' : '#caf8d9'
+  return .2126 * linear[0] + .7152 * linear[1] + .0722 * linear[2]
 }
+
+export function canvasFocusColor(background: string) {
+  return luminance(background) > .235 ? '#104227' : '#caf8d9'
+}
+
+export const contrastingText = (color: string) => luminance(color) > .179 ? '#000' : '#fff'
 
 export const dark: Theme = {
   ...light, name: '深色',
@@ -27,10 +41,11 @@ export const dark: Theme = {
   edge: { ...light.edge, color: '#75988D' },
 }
 
-type Rule = { label: string } & (
+export type Rule = { label: string } & (
   { type: 'name' | 'color' }
   | { type: 'number'; min: number; max: number; step?: number }
   | { type: 'select'; choices: Record<string, string>; numeric?: true }
+  | { type: 'group'; fields: Record<string, Rule> }
 )
 
 const name = (label: string): Rule => ({ label, type: 'name' })
@@ -55,6 +70,11 @@ export const groups = {
     layerGap: number('层级间距', 16, 240), siblingGap: number('同级间距', 4, 160),
     paddingX: number('水平内边距', 0, 48), paddingY: number('垂直内边距', 0, 48),
     maxNodeWidth: number('内容区最大宽度', 120, 1200),
+  } },
+  mastery: { label: '掌握程度展示', fields: {
+    display: select('展示模式', masteryDisplays),
+    colors: { type: 'group', label: '等级颜色',
+      fields: Object.fromEntries(masteryLevels.map(level => [level.key, color(level.label)])) } as Rule,
   } },
 }
 

@@ -1,12 +1,13 @@
 import { addItem, addNode, nameOf, type Content, type Id, type Index, type Item, type Node, type Parent } from './model'
-import { fields, groups, light, type Theme } from './theme'
+import { isMastery, type Mastery } from './mastery'
+import { fields, groups, light, type Rule, type Theme } from './theme'
 
 const SIZE_LIMIT = 32 * 1024 * 1024
 const DEPTH_LIMIT = 256
 const ENTITY_LIMIT = 100_000
 
 type ObjectValue = Record<string, unknown>
-type PackageNode = { name: string; description: string; tags: string[]; children: PackageNode[] }
+type PackageNode = { name: string; description: string; tags: string[]; mastery: Mastery; children: PackageNode[] }
 type PackageTree = { root: PackageNode }
 type PackageFolder = { name: string; items: PackageItem[] }
 type PackageItem = { type: 'tree'; value: PackageTree } | { type: 'folder'; value: PackageFolder }
@@ -153,15 +154,16 @@ export function validateTheme(raw: unknown, unknown: string[] = [], path = 'payl
   const output = structuredClone(light)
   output.name = label(required(top, 'name', path), field(path, 'name'))
   if (Object.hasOwn(top, 'fontFamily')) output.fontFamily = label(top.fontFamily, field(path, 'fontFamily'))
-  for (const [group, settings] of Object.entries(groups)) {
-    if (!Object.hasOwn(top, group)) continue
-    const groupPath = field(path, group)
-    const record = object(top[group], groupPath, Object.keys(settings.fields), unknown)
-    const destination = output[group as keyof typeof groups] as Record<string, unknown>
-    for (const [key, descriptor] of Object.entries(settings.fields)) {
+  function applyGroup(input: unknown, groupPath: string, rules: Record<string, Rule>, destination: Record<string, unknown>) {
+    const record = object(input, groupPath, Object.keys(rules), unknown)
+    for (const [key, descriptor] of Object.entries(rules)) {
       if (!Object.hasOwn(record, key)) continue
       const value = record[key]
       const keyPath = field(groupPath, key)
+      if (descriptor.type === 'group') {
+        applyGroup(value, keyPath, descriptor.fields, destination[key] as Record<string, unknown>)
+        continue
+      }
       if (descriptor.type === 'color' && !/^#[\da-f]{6}$/i.test(string(value, keyPath))) failure(keyPath, '颜色格式须为 #RRGGBB')
       if (descriptor.type === 'number' && (typeof value !== 'number' || !Number.isFinite(value) || value < descriptor.min || value > descriptor.max)) {
         failure(keyPath, '必须在 ' + descriptor.min + '–' + descriptor.max + ' 范围内')
@@ -170,6 +172,11 @@ export function validateTheme(raw: unknown, unknown: string[] = [], path = 'payl
         failure(keyPath, '不支持此值')
       }
       destination[key] = value
+    }
+  }
+  for (const [group, settings] of Object.entries(groups)) {
+    if (Object.hasOwn(top, group)) {
+      applyGroup(top[group], field(path, group), settings.fields, output[group as keyof typeof groups])
     }
   }
   return output
@@ -189,13 +196,16 @@ export function parseExchange(text: string): Exchange {
 
   function node(raw: unknown, path: string): PackageNode {
     addEntity(path)
-    const data = object(raw, path, ['name', 'description', 'tags', 'children', ...meta], unknown)
+    const data = object(raw, path, ['name', 'description', 'tags', 'mastery', 'children', ...meta], unknown)
     checkMeta(data, path)
+    const mastery = Object.hasOwn(data, 'mastery') ? data.mastery : null
+    if (!isMastery(mastery)) failure(field(path, 'mastery'), '须为 null 或整数 1–4')
     const tagNames = new Set<string>()
     const childNames = new Set<string>()
     return {
       name: label(required(data, 'name', path), field(path, 'name')),
       description: Object.hasOwn(data, 'description') ? string(data.description, field(path, 'description')) : '',
+      mastery,
       tags: Object.hasOwn(data, 'tags') ? array(data.tags, field(path, 'tags')).map((raw, offset) => {
         const child = path + '.tags[' + offset + ']'
         const tag = label(raw, child)
@@ -260,7 +270,7 @@ export function exportExchange(kind: Exchange['kind'], index: Index, workspaceNa
   const assertDepth = (depth: number) => { if (depth > DEPTH_LIMIT) failure('', '嵌套过深，请分批导出或使用完整备份') }
   const node = (value: Node, depth: number): PackageNode => {
     assertDepth(depth)
-    return { name: value.name, description: value.description, tags: value.tags,
+    return { name: value.name, description: value.description, tags: value.tags, mastery: value.mastery,
       children: (index.children.get(value.id) ?? []).map(child => node(child, depth + 2)) }
   }
   const tree = (value: Item, depth: number): PackageTree => ({ root: node(index.nodes.get(value.rootId!)!, depth + 1) })
@@ -330,6 +340,7 @@ export function importContent(data: Content, index: Index, target: Parent, roots
   const applyNode = (from: PackageNode, to: Node) => {
     to.description = from.description
     to.tags = from.tags
+    to.mastery = from.mastery
     for (const child of from.children) applyNode(child, addNode(data, index, to.id, child.name))
   }
   const applyItem = (entry: PackageItem, parent: Parent, name?: string): Item => {

@@ -2,6 +2,8 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffec
   type CSSProperties, type DragEvent, type MouseEvent, type PointerEvent } from 'react'
 import { LocateFixed, Map as MapIcon, Maximize, Minus, Plus } from 'lucide-react'
 import { CanvasNodes, type DropMark } from './CanvasNodes'
+import { MasteryFilterControl } from './MasteryControls'
+import { matchMastery, type Mastery } from './mastery'
 import { Minimap } from './Minimap'
 import { edgePath, layout, visibleNodes, type Size } from './layout'
 import { descendants, nodePath, type Direction, type Id, type Index, type Node, type Parent } from './model'
@@ -29,6 +31,7 @@ interface Props {
   drop(id: Id, parent: Id, after?: Parent): void
   note(text: string): void
   minimap?: { shown: boolean; toggle(): void }
+  masteryFilter?: { values: readonly Mastery[]; change(values: Mastery[]): void }
   preview?: boolean
 }
 
@@ -51,11 +54,16 @@ export const Canvas = forwardRef<CanvasActions, Props>(function Canvas(props, re
   const [portSize, setPortSize] = useState({ width: 0, height: 0 })
   const [transient, setTransient] = useState<Viewport>()
   const [drag, setDrag] = useState<DropMark>()
+  const [located, setLocated] = useState<Id>()
+  const locationTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const held = useRef<{ x: number; y: number; start: Viewport; id: number; moved: boolean } | undefined>(undefined)
   const nodeDrag = useRef<Id | undefined>(undefined)
   const anchor = useRef<{ id: Id; x: number; y: number } | undefined>(undefined)
   const rendered = useMemo(() => visibleNodes(index, root, view.collapsed), [index, root, view.collapsed])
   const collapsed = useMemo(() => new Set(view.collapsed), [view.collapsed])
+  const treeId = index.nodes.get(root)!.treeId
+  const filterValues = props.masteryFilter?.values
+  const masteryFilter = useMemo(() => filterValues ? matchMastery(index, treeId, filterValues) : undefined, [index, treeId, filterValues])
   const branchWeights = useMemo(() => view.layout === 'both'
     ? new Map((index.children.get(root) ?? []).map(child => [child.id, 1 + descendants(index.children, child.id).length]))
     : undefined, [index, root, view.layout])
@@ -65,6 +73,15 @@ export const Canvas = forwardRef<CanvasActions, Props>(function Canvas(props, re
   const paths = useMemo(() => new Map(graph.edges.map(edge =>
     [edge.child, edgePath(edge.start, edge.end, edge.vertical, theme.edge.type)])), [graph, theme.edge.type])
   const ink = useMemo(() => [...paths.values()].join(' '), [paths])
+  const filteredInk = useMemo(() => {
+    if (!masteryFilter) return undefined
+    const normal: string[] = [], dimmed: string[] = []
+    for (const [id, path] of paths) {
+      if (masteryFilter.matches.has(id) || masteryFilter.ancestors.has(id)) normal.push(path)
+      else dimmed.push(path)
+    }
+    return { normal: normal.join(' '), dimmed: dimmed.join(' ') }
+  }, [masteryFilter, paths])
   const trail = useMemo(() => props.preview ? '' : nodePath(index, view.selected).map(node => paths.get(node.id)).filter(Boolean).join(' '),
     [index, paths, view.selected, props.preview])
   const previewScale = clamp(Math.min(1, (portSize.width - 36) / Math.max(1, bounds.width), (portSize.height - 30) / Math.max(1, bounds.height)))
@@ -73,6 +90,7 @@ export const Canvas = forwardRef<CanvasActions, Props>(function Canvas(props, re
     y: portSize.height / 2 - (bounds.y + bounds.height / 2) * previewScale }
     : transient ?? view.viewport ?? { x: portSize.width / 2, y: portSize.height / 2, scale: 1 }
 
+  useEffect(() => () => clearTimeout(locationTimer.current), [])
   useLayoutEffect(() => {
     const element = region.current
     if (!element) return
@@ -137,6 +155,11 @@ export const Canvas = forwardRef<CanvasActions, Props>(function Canvas(props, re
   const center = (id: Id) => {
     const box = graph.nodes.get(id)
     if (!box) return
+    if (masteryFilter && !masteryFilter.matches.has(id)) {
+      setLocated(id)
+      clearTimeout(locationTimer.current)
+      locationTimer.current = setTimeout(() => setLocated(undefined), 1350)
+    }
     props.update({ viewport: { ...port, x: portSize.width / 2 - (box.x + box.width / 2) * port.scale,
       y: portSize.height / 2 - (box.y + box.height / 2) * port.scale } })
   }
@@ -309,15 +332,23 @@ export const Canvas = forwardRef<CanvasActions, Props>(function Canvas(props, re
       <svg aria-hidden className="connections" style={{ left: svg.x, top: svg.y }} width={svg.width} height={svg.height}
         viewBox={[svg.x, svg.y, svg.width, svg.height].join(' ')} stroke={theme.edge.color} strokeWidth={theme.edge.width}
         strokeLinejoin="round" strokeLinecap="round" fill="none">
-        <path d={ink} />
+        {filteredInk ? <>
+          {!!filteredInk.dimmed && <path d={filteredInk.dimmed} opacity=".28" />}
+          {!!filteredInk.normal && <path d={filteredInk.normal} />}
+        </> : <path d={ink} />}
         {trail && <path className="selection-trail" d={trail} strokeWidth={theme.edge.width + 1.5} />}
       </svg>
       <CanvasNodes rendered={rendered} graph={graph} index={index} collapsed={collapsed} direction={view.layout}
-        root={root} selected={view.selected} drag={drag} preview={!!props.preview} theme={theme} register={register} />
+        root={root} selected={view.selected} drag={drag} preview={!!props.preview} theme={theme} register={register}
+        filter={masteryFilter} located={located} />
     </div>
     {!props.preview && <div className="canvas-controls" ref={controls}>
+      {masteryFilter?.matches.size === 0 && <div className="mastery-filter-empty" role="status">
+        <span>无匹配的知识节点</span>
+        <button type="button" className="text-button" onClick={() => props.masteryFilter?.change([])}>清空筛选</button>
+      </div>}
       {props.minimap?.shown && <Minimap graph={graph} edges={ink} trail={trail} root={root} selected={view.selected} port={port} size={portSize}
-        total={index.byTree.get(index.nodes.get(root)!.treeId)?.length ?? rendered.length} center={center} cancel={() => setTransient(undefined)}
+        total={index.byTree.get(treeId)?.length ?? rendered.length} center={center} cancel={() => setTransient(undefined)}
         navigate={(point, commit) => {
           const next = { scale: port.scale, x: portSize.width / 2 - point.x * port.scale, y: portSize.height / 2 - point.y * port.scale }
           if (commit) { props.update({ viewport: next }); setTransient(undefined) }
@@ -333,6 +364,8 @@ export const Canvas = forwardRef<CanvasActions, Props>(function Canvas(props, re
         <button className="icon" onClick={fit} title="适应画布" aria-label="适应画布"><Maximize /></button>
         {props.minimap && <button className="icon minimap-toggle" aria-label="小地图" title={props.minimap.shown ? '收起小地图' : '显示小地图'}
           aria-pressed={props.minimap.shown} onClick={props.minimap.toggle}><MapIcon /></button>}
+        {props.masteryFilter && <MasteryFilterControl values={props.masteryFilter.values} matched={masteryFilter?.matches.size}
+          colors={theme.mastery.colors} change={props.masteryFilter.change} />}
         <i />
         <button className="icon" onClick={() => zoom(port.scale / 1.2)} title="缩小" aria-label="缩小"><Minus /></button>
         <button className="zoom" onClick={() => zoom(1)} title="缩放复位">{Math.round(port.scale * 100)}%</button>

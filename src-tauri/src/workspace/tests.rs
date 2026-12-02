@@ -29,6 +29,7 @@ fn edit(workspace: &mut Workspace, name: &str) {
                     name: name.into(),
                     description: "公式 $a^2$\n第二行".into(),
                     tags: vec!["标签".into()],
+                    mastery: Some(3),
                     order: 0,
                     created_at: now.clone(),
                     updated_at: now,

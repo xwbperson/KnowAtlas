@@ -1,9 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react'
 import { BookOpen, ChevronDown, ChevronRight, CircleHelp, Folder, GitFork, Plus, Search, X } from 'lucide-react'
 import { MathText } from './formula'
+import { countMastery, type Mastery } from './mastery'
+import { MasteryDistribution, MasteryPicker } from './MasteryControls'
 import { descendants, directoryPath, nodePath, type Id, type Index, type Item, type Kind, type Node, type Parent, type Target } from './model'
 import type { Controller } from './controller'
 import type { View } from './store'
+import type { Theme } from './theme'
+
+type MasteryColors = Theme['mastery']['colors']
 
 const DIRECTORY_DRAG = 'application/x-knowatlas-directory'
 export function Directory({ index, view, pick, toggle, context, move }: {
@@ -108,8 +113,9 @@ function DescriptionEditor({ id, value, controller }: { id: Id; value: string; c
     onBlur={() => void controller.flushDrafts()} />
 }
 
-export function Inspector({ node, index, controller, selection }: {
-  node?: Node; index: Index; controller: Controller; selection: Parent
+export function Inspector({ node, index, controller, selection, colors, changeMastery }: {
+  node?: Node; index: Index; controller: Controller; selection: Parent; colors: MasteryColors
+  changeMastery(id: Id, value: Mastery): void
 }) {
   const [editing, setEditing] = useState(false)
   const [tag, setTag] = useState('')
@@ -169,6 +175,10 @@ export function Inspector({ node, index, controller, selection }: {
         <datalist id="known-tags">{labels.map(label => <option key={label} value={label} />)}</datalist>
         <button className="icon border" type="submit" title="添加标签" aria-label="添加标签"><Plus /></button>
       </form>
+    </div>
+    <div className="field">
+      <span>掌握程度</span>
+      <MasteryPicker key={node.id} value={node.mastery} colors={colors} change={value => changeMastery(node.id, value)} />
     </div>
     <button className="text-button details" onClick={() => setDetails(!details)} aria-expanded={details}>
       {details ? <ChevronDown size={14} /> : <ChevronRight size={14} />} 节点详情
@@ -298,9 +308,14 @@ export function folderCounts(index: Index, id: Parent) {
     nodes: trees.reduce((count, tree) => count + Math.max(0, (index.byTree.get(tree.id)?.length ?? 0) - 1), 0) }
 }
 
-export function FolderPage({ index, id, name, pick, create }: { index: Index; id: Parent; name: string; pick(id: Id): void; create(kind: Kind): void }) {
+export function FolderPage({ index, id, name, colors, pick, create }: {
+  index: Index; id: Parent; name: string; colors: MasteryColors; pick(id: Id): void; create(kind: Kind): void
+}) {
   const rows = index.directory.get(id) ?? []
-  const counts = folderCounts(index, id)
+  const counts = useMemo(() => folderCounts(index, id), [index, id])
+  const mastery = useMemo(() => id
+    ? countMastery(descendants(index.directory, id).flatMap(item => index.byTree.get(item.id) ?? []))
+    : countMastery(index.nodes.values()), [index, id])
   return <section className="folder-page">
     <div className="folder-intro">
       <div className="section-mark"><Folder size={24} /></div>
@@ -309,6 +324,10 @@ export function FolderPage({ index, id, name, pick, create }: { index: Index; id
       <div className="form-row"><button className="button primary" onClick={() => create('tree')}><Plus size={16} /> 新建知识树</button>
         <button className="button" onClick={() => create('folder')}>新建文件夹</button></div>
     </div>
+    <details className="folder-mastery">
+      <summary>掌握程度分布</summary>
+      <MasteryDistribution counts={mastery} colors={colors} />
+    </details>
     {rows.length ? <div className="folder-rows">
       {rows.map(item => <button className="folder-row" key={item.id} onClick={() => pick(item.id)}>
         {item.kind === 'folder' ? <Folder size={20} /> : <GitFork size={20} />}
@@ -321,7 +340,16 @@ export function FolderPage({ index, id, name, pick, create }: { index: Index; id
   </section>
 }
 
-export function Overview({ index, go }: { index: Index; go(id: Parent): void }) {
+export function Overview({ index, go, colors, tree, node }: {
+  index: Index; go(id: Parent): void; colors: MasteryColors; tree: Parent; node?: Id
+}) {
+  const [scope, setScope] = useState('workspace')
+  const mastery = useMemo(() => {
+    if (scope === 'tree' && tree) return countMastery(index.byTree.get(tree) ?? [])
+    const branch = scope === 'branch' && node ? index.nodes.get(node) : undefined
+    if (branch) return countMastery([branch, ...descendants(index.children, branch.id)])
+    return countMastery(index.nodes.values())
+  }, [index, node, scope, tree])
   const counts = folderCounts(index, null)
   const top = index.directory.get(null) ?? []
   const unfiled = top.filter(item => item.kind === 'tree')
@@ -332,6 +360,15 @@ export function Overview({ index, go }: { index: Index; go(id: Parent): void }) 
   return <div className="overview">
     <div className="metrics">{[['知识节点', counts.nodes], ['知识树', counts.trees], ['文件夹', counts.folders]].map(([label, count]) =>
       <div key={label}><strong>{count}</strong><span>{label}</span></div>)}</div>
+    <div className="mastery-heading">
+      <h3>掌握程度分布</h3>
+      <select aria-label="掌握程度统计范围" value={scope} onChange={event => setScope(event.target.value)}>
+        <option value="workspace">整个工作区</option>
+        {tree && <option value="tree">当前知识树</option>}
+        {node && <option value="branch">选中节点子树</option>}
+      </select>
+    </div>
+    <MasteryDistribution counts={mastery} colors={colors} />
     <h3>领域分布</h3>
     {groups.map(group => <button className="stat-row" type="button" key={group.id ?? 'unfiled'} onClick={() => go(group.id)}>
       <span>{group.name}</span><meter min={0} max={Math.max(1, counts.nodes)} value={group.count} /><strong>{group.count}</strong>

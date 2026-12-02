@@ -33,7 +33,8 @@ export function diffContent(before: Content, after: Content): ContentChange {
   return {
     items: diffRows(before.items, after.items, (a, b) => sameRecord(a, b) && a.kind === b.kind && a.rootId === b.rootId),
     nodes: diffRows(before.nodes, after.nodes, (a, b) => sameRecord(a, b) && a.treeId === b.treeId
-      && a.description === b.description && a.tags.length === b.tags.length && a.tags.every((tag, i) => tag === b.tags[i])),
+      && a.description === b.description && a.mastery === b.mastery
+      && a.tags.length === b.tags.length && a.tags.every((tag, i) => tag === b.tags[i])),
   }
 }
 

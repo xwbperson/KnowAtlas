@@ -1,12 +1,13 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowDownToLine, ArrowUpRight, FolderOpen, GitFork, Plus, X } from 'lucide-react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { ArrowDownToLine, ArrowUpRight, Check, ChevronRight, FolderOpen, GitFork, Plus, X } from 'lucide-react'
 import { Canvas } from './Canvas'
 import type { CloseDialog, Dialog } from './controller'
 import type { Exchange, ImportRoot } from './exchange'
 import { importTotals, validateTheme } from './exchange'
+import type { Mastery } from './mastery'
 import { hasNameLineBreak, indexContent, type Content, type Direction } from './model'
 import { layoutNames, message, type Backup, type Settings } from './store'
-import { dark, fields, groups, light, type Theme } from './theme'
+import { dark, fields, groups, light, type Rule, type Theme } from './theme'
 
 export function Modal({ spec, resolve }: { spec: Dialog; resolve: CloseDialog }) {
   const element = useRef<HTMLDialogElement>(null)
@@ -44,10 +45,15 @@ export function Modal({ spec, resolve }: { spec: Dialog; resolve: CloseDialog })
   </dialog>
 }
 
-export type MenuEntry = { text: string; run(): void; icon?: ReactNode; shortcut?: string; disabled?: boolean; danger?: boolean } | null
+type MenuLabel = { text: string; icon?: ReactNode; disabled?: boolean }
+type MenuAction = MenuLabel & { run(): void; shortcut?: string; danger?: boolean; checked?: boolean; title?: string }
+export type MenuEntry = MenuAction | (MenuLabel & { children: MenuAction[] }) | null
 export function PopupMenu({ entries, x, y, close }: { entries: MenuEntry[]; x: number; y: number; close(): void }) {
   const menu = useRef<HTMLDivElement>(null)
+  const sub = useRef<HTMLDivElement>(null)
+  const [branch, setBranch] = useState<{ anchor: HTMLButtonElement; entries: MenuAction[]; label: string }>()
   const [position, setPosition] = useState({ left: x, top: y })
+  const [subPosition, setSubPosition] = useState({ left: x, top: y })
   useLayoutEffect(() => {
     const element = menu.current
     if (!element) return
@@ -61,27 +67,70 @@ export function PopupMenu({ entries, x, y, close }: { entries: MenuEntry[]; x: n
       })
     }
   }, [x, y])
+  useLayoutEffect(() => {
+    const popup = sub.current
+    if (!branch || !popup) return
+    const anchor = branch.anchor.getBoundingClientRect()
+    const left = anchor.right + popup.offsetWidth + 10 <= innerWidth
+      ? anchor.right + 4 : anchor.left - popup.offsetWidth - 4
+    setSubPosition({ left: Math.max(6, left), top: Math.min(Math.max(6, anchor.top), innerHeight - popup.offsetHeight - 6) })
+    const active = popup.querySelector<HTMLButtonElement>('[aria-checked=true]') ?? popup.querySelector<HTMLButtonElement>('button:not(:disabled)')
+    active?.focus({ preventScroll: true })
+  }, [branch])
   useEffect(() => {
-    function dismiss(event: PointerEvent) { if (!menu.current?.contains(event.target as Node)) close() }
+    function dismiss(event: PointerEvent) {
+      const target = event.target as Node
+      if (!menu.current?.contains(target) && !sub.current?.contains(target)) close()
+    }
     window.addEventListener('pointerdown', dismiss)
     return () => window.removeEventListener('pointerdown', dismiss)
   }, [close])
-  return <div ref={menu} role="menu" className="popup" style={position} onContextMenu={event => event.preventDefault()}
-    onKeyDown={event => {
-      const buttons = [...(menu.current?.querySelectorAll('button:not(:disabled)') ?? [])] as HTMLButtonElement[]
-      const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
-      if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); close() }
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault()
-        buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus()
-      }
-    }}>
-    {entries.map((entry, index) => entry ? <button key={index} type="button" role="menuitem" disabled={entry.disabled}
+  function navigate(event: KeyboardEvent<HTMLDivElement>, inBranch = false) {
+    if (inBranch && (event.key === 'ArrowLeft' || event.key === 'Escape')) {
+      event.preventDefault()
+      branch?.anchor.focus({ preventScroll: true })
+      setBranch(undefined)
+    } else if (event.key === 'Escape' || event.key === 'Tab') {
+      event.preventDefault()
+      close()
+    } else if (!inBranch && event.key === 'ArrowRight' && document.activeElement instanceof HTMLButtonElement
+      && document.activeElement.hasAttribute('aria-haspopup')) {
+      event.preventDefault()
+      document.activeElement.click()
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
+      const at = buttons.indexOf(document.activeElement as HTMLButtonElement)
+      buttons[(at + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus()
+    }
+  }
+  function action(entry: MenuAction, index: number) {
+    return <button key={index} type="button" role={entry.checked === undefined ? 'menuitem' : 'menuitemradio'}
+      aria-checked={entry.checked} disabled={entry.disabled} title={entry.title}
       aria-keyshortcuts={entry.shortcut?.replaceAll('Ctrl', 'Control')}
       className={entry.danger ? 'text-danger' : undefined} onClick={() => { close(); entry.run() }}>
-      <span className="popup-icon" aria-hidden="true">{entry.icon}</span><span>{entry.text}</span>{entry.shortcut && <kbd aria-hidden="true">{entry.shortcut}</kbd>}
-    </button> : <hr key={index} />)}
-  </div>
+      <span className="popup-icon" aria-hidden="true">{entry.checked ? <Check /> : entry.icon}</span>
+      <span>{entry.text}</span>{entry.shortcut && <kbd aria-hidden="true">{entry.shortcut}</kbd>}
+    </button>
+  }
+  return <>
+    <div ref={menu} role="menu" className="popup" style={position} onContextMenu={event => event.preventDefault()}
+      onKeyDown={event => navigate(event)}>
+      {entries.map((entry, index) => {
+        if (!entry) return <hr key={index} />
+        if (!('children' in entry)) return action(entry, index)
+        return <button key={index} type="button" role="menuitem" disabled={entry.disabled} aria-haspopup="menu"
+          aria-expanded={branch?.entries === entry.children}
+          onClick={event => setBranch({ anchor: event.currentTarget, entries: entry.children, label: entry.text })}>
+          <span className="popup-icon" aria-hidden="true">{entry.icon}</span><span>{entry.text}</span><ChevronRight size={14} aria-hidden="true" />
+        </button>
+      })}
+    </div>
+    {branch && <div ref={sub} role="menu" className="popup" aria-label={branch.label} style={subPosition}
+      onContextMenu={event => event.preventDefault()} onKeyDown={event => navigate(event, true)}>
+      {branch.entries.map(action)}
+    </div>}
+  </>
 }
 
 export function Startup({ open, create, restore, importWorkspace, busy }: {
@@ -161,11 +210,12 @@ export function ImportPanel({ exchange, roots, target, existingTags }: { exchang
 const sampleData: Content = {
   items: [{ id: 'tree', kind: 'tree', parentId: null, rootId: 'root', name: '知识树', order: 0, createdAt: '', updatedAt: '' }],
   nodes: [
-    { id: 'root', name: '知识树', parentId: null, order: 0 },
-    { id: 'a', name: '定义与性质', parentId: 'root', order: 0 },
-    { id: 'b', name: '公式 $a^2+b^2=c^2$', parentId: 'root', order: 1 },
-    { id: 'c', name: '应用示例', parentId: 'a', order: 0 },
-  ].map(node => ({ ...node, treeId: 'tree', description: '', tags: [], createdAt: '', updatedAt: '' })),
+    { id: 'root', name: '知识树', parentId: null, order: 0, mastery: null },
+    { id: 'a', name: '定义与性质', parentId: 'root', order: 0, mastery: 1 },
+    { id: 'b', name: '公式 $a^2+b^2=c^2$', parentId: 'root', order: 1, mastery: 2 },
+    { id: 'c', name: '应用示例', parentId: 'a', order: 0, mastery: 3 },
+    { id: 'd', name: '综合运用', parentId: 'b', order: 0, mastery: 4 },
+  ].map(node => ({ ...node, mastery: node.mastery as Mastery, treeId: 'tree', description: '', tags: [], createdAt: '', updatedAt: '' })),
 }
 const sample = indexContent(sampleData)
 const noop = () => undefined
@@ -193,12 +243,17 @@ export function ThemePanel({ theme, settings, unknown = [], previewOnly = false,
     } catch (error) { setError(message(error)); onError?.(message(error)) }
   }
 
-  function input(name: string, rule: (typeof fields)[keyof typeof fields], value: unknown, group?: string) {
-    const change = (newValue: unknown) => update(group
-      ? { ...draft, [group]: { ...draft[group] as Record<string, unknown>, [name]: newValue } }
-      : { ...draft, [name]: newValue }, preferences)
+  function input(name: string, rule: Rule, value: unknown, change: (value: unknown) => void): ReactNode {
+    if (rule.type === 'group') {
+      const values = value as Record<string, unknown>
+      return <fieldset className="theme-field-group" key={name}>
+        <legend>{rule.label}</legend>
+        <div className="theme-fields">{Object.entries(rule.fields).map(([key, child]) =>
+          input(key, child, values[key], value => change({ ...values, [key]: value })))}</div>
+      </fieldset>
+    }
     return <label className="theme-field" key={name}><span>{rule.label}</span>
-      {rule.type === 'select' ? <select value={String(value)} onChange={event => change(rule.numeric ? Number(event.target.value) : event.target.value)}>
+      {rule.type === 'select' ? <select aria-label={rule.label} value={String(value)} onChange={event => change(rule.numeric ? Number(event.target.value) : event.target.value)}>
         {Object.entries(rule.choices).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
       </select> : rule.type === 'number' ? <input className="input" type="number" required min={rule.min} max={rule.max} step="any"
         title={rule.min + '–' + rule.max} value={typeof value === 'number' ? value : ''}
@@ -225,7 +280,7 @@ export function ThemePanel({ theme, settings, unknown = [], previewOnly = false,
         <button className="button" type="button" onClick={() => update(dark, { ...preferences, appearance: 'dark' })}>深色预设</button>
       </div>
       <div className="theme-fields">
-        {Object.entries(fields).map(([key, rule]) => input(key, rule, draft[key]))}
+        {Object.entries(fields).map(([key, rule]) => input(key, rule, draft[key], value => update({ ...draft, [key]: value }, preferences)))}
         <label className="theme-field">界面外观<select value={preferences.appearance} onChange={event => update(draft, { ...preferences,
           appearance: event.target.value === 'dark' ? 'dark' : 'light' })}><option value="light">浅色</option><option value="dark">深色</option></select></label>
         <label className="theme-field">默认布局<select value={preferences.layout} onChange={event => update(draft, { ...preferences, layout: event.target.value as Direction })}>
@@ -233,10 +288,13 @@ export function ThemePanel({ theme, settings, unknown = [], previewOnly = false,
         <label className="theme-field">默认展开层级<input className="input" type="number" min={0} max={20} required
           value={preferences.expandDepth} onChange={event => update(draft, { ...preferences, expandDepth: Number(event.target.value) })} /></label>
       </div>
-      {Object.entries(groups).map(([key, group]) => <details className="theme-section" key={key}>
-        <summary>{group.label}</summary><div className="theme-fields">{Object.entries(group.fields).map(([name, rule]) =>
-          input(name, rule, (draft[key] as Record<string, unknown>)[name], key))}</div>
-      </details>)}
+      {Object.entries(groups).map(([key, group]) => {
+        const values = draft[key] as Record<string, unknown>
+        return <details className="theme-section" key={key}>
+          <summary>{group.label}</summary><div className="theme-fields">{Object.entries(group.fields).map(([name, rule]) =>
+            input(name, rule, values[name], value => update({ ...draft, [key]: { ...values, [name]: value } }, preferences)))}</div>
+        </details>
+      })}
       {error && <p className="inline-error">{error}</p>}
     </>}
   </div>

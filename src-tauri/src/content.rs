@@ -8,6 +8,8 @@ use std::{
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+pub const DATA_VERSION: u32 = 2;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Item {
@@ -30,6 +32,7 @@ pub struct Node {
     pub name: String,
     pub description: String,
     pub tags: Vec<String>,
+    pub mastery: Option<u8>,
     pub order: u32,
     pub created_at: String,
     pub updated_at: String,
@@ -163,6 +166,12 @@ pub fn validate(content: &Content) -> Result<()> {
     let mut node_parents = HashMap::new();
     for node in &content.nodes {
         assert_name(&node.name)?;
+        if node.mastery.is_some_and(|value| !(1..=4).contains(&value)) {
+            return Err(err(format!(
+                "节点「{}」的掌握程度须为未评估或 L1–L4",
+                node.name
+            )));
+        }
         let mut tags = HashSet::new();
         for tag in &node.tags {
             assert_name(tag)?;
@@ -196,7 +205,6 @@ pub fn validate(content: &Content) -> Result<()> {
 }
 
 const SCHEMA: &str = "
-    PRAGMA user_version=1;
     CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE item(
         id TEXT PRIMARY KEY, parent TEXT REFERENCES item DEFERRABLE INITIALLY DEFERRED,
@@ -238,6 +246,7 @@ pub fn create(path: &Path, id: Uuid) -> Result<Connection> {
     )?;
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA)?;
+    tx.pragma_update(None, "user_version", DATA_VERSION)?;
     tx.execute(
         "INSERT INTO meta VALUES ('workspace',?1), ('revision',?2), ('initial_revision',?2)",
         (id.to_string(), Uuid::new_v4().to_string()),
@@ -285,7 +294,7 @@ pub fn prepare_active(path: &Path, id: Uuid) -> Result<(String, Content)> {
 
 fn inspect(conn: &Connection, id: Uuid) -> Result<Content> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != 1 {
+    if version != i64::from(DATA_VERSION) {
         return Err(err(format!("数据库版本 {version} 不兼容")));
     }
     let workspace: String =
