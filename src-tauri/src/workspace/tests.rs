@@ -41,14 +41,65 @@ fn edit(workspace: &mut Workspace, name: &str) {
         )
         .unwrap();
     workspace
-        .preferences("theme", json!({ "name": name }))
-        .unwrap();
-    workspace
-        .preferences("settings", json!({ "layout": name }))
+        .preferences(
+            "configuration",
+            json!({ "theme": { "name": name }, "settings": { "layout": name } }),
+        )
         .unwrap();
     workspace
         .preferences("view", json!({ "scroll": name }))
         .unwrap();
+}
+
+#[test]
+fn configuration_is_committed_as_one_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut workspace = Workspace::create(directory.path().into(), "配置").unwrap();
+    let root = workspace.root.clone();
+    let legacy = json!({"layout": "right"});
+    write_json(&root.join(SETTINGS), &legacy).unwrap();
+    assert_eq!(workspace.session().unwrap().settings, legacy);
+    let (old_snapshot, _) = workspace.snapshot("manual").unwrap();
+
+    let theme = json!({"name": "新主题"});
+    let settings = json!({"appearance": "dark", "layout": "left"});
+    let chosen = json!({"theme": theme, "settings": settings});
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ allows readers but blocks replacing the active file.
+        let _locked = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(root.join(THEME))
+            .unwrap();
+        assert!(workspace
+            .preferences("configuration", chosen.clone())
+            .is_err());
+        assert_eq!(configuration(&root).unwrap(), (json!({}), legacy.clone()));
+    }
+    workspace.preferences("configuration", chosen).unwrap();
+    let (saved_snapshot, _) = workspace.snapshot("manual").unwrap();
+    assert_eq!(
+        configuration(&saved_snapshot).unwrap(),
+        (theme.clone(), settings.clone())
+    );
+    assert_eq!(configuration(&old_snapshot).unwrap(), (json!({}), legacy));
+    drop(workspace);
+    let mut workspace = Workspace::open(root).unwrap();
+    let reopened = workspace.session().unwrap();
+    assert_eq!(
+        (reopened.theme, reopened.settings),
+        (theme, settings.clone())
+    );
+
+    let imported = json!({"name": "导入的主题"});
+    workspace.preferences("theme", imported.clone()).unwrap();
+    let after_import = workspace.session().unwrap();
+    assert_eq!(
+        (after_import.theme, after_import.settings),
+        (imported, settings)
+    );
 }
 
 fn compare(root: &Path, backup: &Path) {

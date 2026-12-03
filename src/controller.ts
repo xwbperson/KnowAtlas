@@ -18,8 +18,9 @@ type Draft = { id: Id; stamp: number } & (
   { kind: TextField; value: string } | { kind: 'tags'; value: string[] }
 )
 type SaveState = { kind: 'saved' | 'pending' | 'saving' | 'failed'; error?: string }
+type RunTask = () => Promise<void | boolean> | void | boolean
 type RunOptions = { draft?: boolean; indicator?: boolean; whenBusy?: 'navigate' | 'close' | 'edit' }
-type PendingRun = { task: () => Promise<void> | void; options: RunOptions; token: string | undefined }
+type PendingRun = { task: RunTask; options: RunOptions; token: string | undefined }
 const blankHistory = (): History => ({ undo: [], redo: [] })
 type Snapshot = { current: Session | null; history: History }
 
@@ -44,7 +45,7 @@ export function useController() {
   const pendingSince = useRef(0)
   const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const viewTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const viewWrite = useRef<Promise<void> | undefined>(undefined)
+  const viewWrite = useRef<Promise<string | undefined> | undefined>(undefined)
   const flushing = useRef<Promise<boolean> | undefined>(undefined)
   const viewVersion = useRef(0)
   const savedViewVersion = useRef(0)
@@ -105,15 +106,19 @@ export function useController() {
     if (!session || savedViewVersion.current === requested) return
     const writing = api.preferences(session, 'view', session.view)
       .then(() => {
-        if (state.current.current?.token !== session.token) return
-        savedViewVersion.current = requested
-        setViewNotice('')
+        if (state.current.current?.token === session.token) {
+          savedViewVersion.current = requested
+          setViewNotice('')
+        }
+        return undefined
       })
       .catch(error => {
-        if (state.current.current?.token === session.token) setViewNotice('浏览状态保存失败。' + message(error))
+        const reason = message(error) || '浏览状态暂时不可写'
+        if (state.current.current?.token === session.token) setViewNotice('浏览状态保存失败。' + reason)
+        return reason
       }).finally(() => { if (viewWrite.current === writing) viewWrite.current = undefined })
     viewWrite.current = writing
-    await writing
+    return writing
   }
 
   async function persist(data: Content, patch: ContentPatch, history: History) {
@@ -187,7 +192,14 @@ export function useController() {
     return draft?.kind === 'tags' ? draft.value : node.tags
   }
   function updateTag(node: Node, input: string, remove = false): boolean {
-    if (active.current || composing.current.size) return false
+    if (active.current) {
+      notify('正在处理上一项操作，请稍后重试标签编辑')
+      return false
+    }
+    if (composing.current.size) {
+      notify('请先完成当前输入法组字')
+      return false
+    }
     let tag: string
     try { tag = nameOf(input) }
     catch (error) { notify(message(error)); return false }
@@ -219,7 +231,7 @@ export function useController() {
 
   async function flushDrafts(everyField = true, drain = true): Promise<boolean> {
     clearTimeout(draftTimer.current)
-    if (flushing.current) {
+    while (flushing.current) {
       if (!(await flushing.current)) return false
       if (!drain) return true
     }
@@ -262,6 +274,13 @@ export function useController() {
     }
   }
 
+  async function finishEditing(): Promise<boolean> {
+    if (!active.current) return flushDrafts()
+    if (!drafts.current.size && !composing.current.size) return true
+    notify('正在处理上一项操作，编辑草稿已保留')
+    return false
+  }
+
   async function protectDraft(): Promise<boolean> {
     if (composing.current.size) {
       notify('请先完成当前输入法组字')
@@ -277,29 +296,33 @@ export function useController() {
     return true
   }
 
-  async function run(task: () => Promise<void> | void, options: RunOptions = {}) {
+  async function run(task: RunTask, options: RunOptions = {}) {
     if (active.current) {
       const pending = { task, options, token: state.current.current?.token }
       const closing = deferred.current?.options.whenBusy === 'close'
-      if (options.whenBusy === 'edit') {
-        if (!closing) queuedEdits.current.push(pending)
+      if (options.whenBusy === 'edit' && !closing) {
+        queuedEdits.current.push(pending)
       } else if (options.whenBusy === 'close' || (options.whenBusy === 'navigate' && !closing)) {
         deferred.current = pending
-      }
+      } else notify(closing ? '窗口正在关闭' : '正在处理上一项操作，请稍后重试')
       return
     }
     active.current = true
     if (options.indicator) setBusy(true)
     let completed = false
+    let errorText = ''
     try {
       if (options.draft !== false && !(await protectDraft())) return
-      await task()
-      completed = true
-    } catch (error) { notify(message(error)) }
+      completed = (await task()) !== false
+    } catch (error) { errorText = message(error) }
     finally {
       active.current = false
       if (options.indicator) setBusy(false)
-      if (!completed) queuedEdits.current = []
+      if (!completed && queuedEdits.current.length) {
+        errorText = [errorText, '后续编辑未执行，请重试'].filter(Boolean).join('。')
+        queuedEdits.current = []
+      }
+      if (errorText) notify(errorText)
       // Preserve the order of discrete edits before a deferred navigation or close.
       const edit = queuedEdits.current.shift()
       const pending = edit ?? deferred.current
@@ -310,12 +333,13 @@ export function useController() {
     }
   }
 
-  async function settings(kind: 'theme' | 'settings', data: Session['theme'] | Session['settings']) {
+  async function settings(data: Pick<Session, 'theme'> & Partial<Pick<Session, 'settings'>>) {
     const current = state.current.current
     if (!current) return
-    await api.preferences(current, kind, data)
+    if (data.settings) await api.preferences(current, 'configuration', data)
+    else await api.preferences(current, 'theme', data.theme)
     const latest = state.current.current
-    if (latest?.token === current.token) publish({ ...latest, [kind]: data })
+    if (latest?.token === current.token) publish({ ...latest, ...data })
   }
 
   useEffect(() => {
@@ -338,7 +362,7 @@ export function useController() {
   const saveState: SaveState = writingContent ? { kind: 'saving' }
     : queuedEdits.current.length && save.kind === 'saved' ? { kind: 'pending' } : save
   return { screen, state, busy, dialog, save: saveState, notice, viewNotice, backupNotice, notify, ask, install, view, flushView,
-    command, undo, protectDraft, run, settings, updateDraft, getDraft, getTags, updateTag, discard, compose, flushDrafts }
+    command, undo, run, settings, updateDraft, getDraft, getTags, updateTag, discard, compose, finishEditing }
 }
 
 export type Controller = ReturnType<typeof useController>

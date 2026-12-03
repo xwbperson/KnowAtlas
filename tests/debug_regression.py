@@ -615,6 +615,123 @@ def check_mastery_commands(page, base):
     print("Queued mastery edits, no-op history, text focus, and draft and import failure boundaries passed", flush=True)
 
 
+def check_followup_edits(page, base):
+    folder = base / "sequential"
+    seed(page, folder)
+    target = node(page, "分支")
+    summary = page.locator(".mastery-picker summary")
+    status = page.locator(".save-indicator")
+    tag = page.get_by_label("标签", exact=True)
+    target.click()
+    tag.fill("待添加标签")
+
+    page.evaluate("window.kaTest.delay=1200")
+    target.press("Alt+2")
+    expect(status).to_have_text("保存中")
+    page.get_by_role("button", name="添加标签", exact=True).click()
+    expect(page.locator(".toast")).to_contain_text("请稍后重试标签编辑")
+    expect(tag).to_have_value("待添加标签")
+    target.press("Control+z")
+    expect(redo_button(page)).to_be_enabled()
+    expect(summary).to_contain_text("未评估")
+    assert content(folder)[1]["分支"]["mastery"] is None
+
+    page.evaluate("window.kaTest.delay=750")
+    redo_button(page).click()
+    expect(status).to_have_text("保存中")
+    target.press("F2")
+    name_form(page, "重命名", "新名称", "保存")
+    expect(node(page, "新名称")).to_be_visible()
+    expect(summary).to_contain_text("L2")
+    page.get_by_role("button", name="添加标签", exact=True).click()
+    wait_saved(page)
+    assert "待添加标签" in content(folder)[1]["新名称"]["tags"]
+
+    target = node(page, "新名称")
+    page.evaluate("window.kaTest.delay=750")
+    undo(page)
+    expect(status).to_have_text("保存中")
+    target.press("Control+y")
+    wait_saved(page)
+    expect(redo_button(page)).to_be_disabled()
+    assert "待添加标签" in content(folder)[1]["新名称"]["tags"]
+
+    page.evaluate("window.kaTest.delay=750; window.kaTest.fail='模拟评级保存失败'")
+    target.press("Alt+4")
+    expect(status).to_have_text("保存中")
+    undo(page)
+    failure = heading_dialog(page, "无法保存掌握程度")
+    page.evaluate("window.kaTest.fail=''")
+    failure.get_by_role("button", name="取消", exact=True).click()
+    expect(page.locator(".toast")).to_contain_text("后续编辑未执行")
+    wait_saved(page)
+    after = content(folder)[1]["新名称"]
+    assert after["mastery"] == 2 and "待添加标签" in after["tags"]
+    print("Queued undo, redo and rename, tag retry, and failed edit cancellation passed", flush=True)
+
+
+def check_preferences_and_backup(page, base):
+    folder = base / "preferences"
+    seed(page, folder)
+    theme_path = folder / "config" / "theme.json"
+    settings_path = folder / "config" / "settings.json"
+    original_theme, original_settings = theme_path.read_bytes(), settings_path.read_bytes()
+    page.get_by_role("button", name="设置", exact=True).click()
+    settings = heading_dialog(page, "外观与布局")
+    settings.get_by_role("button", name="深色预设", exact=True).click()
+    settings.get_by_label("默认布局").select_option("left")
+    page.evaluate("window.kaTest.failPreferences = ['configuration', 'settings']")
+    settings.get_by_role("button", name="应用设置", exact=True).click()
+    expect(settings.get_by_role("alert")).to_contain_text("测试配置写入失败")
+    assert theme_path.read_bytes() == original_theme and settings_path.read_bytes() == original_settings
+    settings.get_by_role("button", name="取消", exact=True).click()
+    expect(page.locator(".app.dark")).to_have_count(0)
+
+    page.evaluate("window.kaTest.failPreferences = []")
+    page.get_by_role("button", name="设置", exact=True).click()
+    settings = heading_dialog(page, "外观与布局")
+    expect(settings.get_by_label("默认布局")).to_have_value("right")
+    settings.get_by_role("button", name="深色预设", exact=True).click()
+    settings.get_by_label("默认布局").select_option("left")
+    settings.get_by_role("button", name="应用设置", exact=True).click()
+    expect(page.locator(".app.dark")).to_be_visible()
+    menu(page, "关闭工作区")
+    prepare_picks(page, folder)
+    page.get_by_role("button", name="打开工作区", exact=True).click()
+    expect(page.locator(".app.dark")).to_be_visible()
+    page.get_by_role("button", name="设置", exact=True).click()
+    settings = heading_dialog(page, "外观与布局")
+    expect(settings.get_by_label("默认布局")).to_have_value("left")
+    settings.get_by_role("button", name="取消", exact=True).click()
+
+    snapshots = folder / "backups" / "manual"
+    view_path = folder / "state" / "session.json"
+    saved_view = view_path.read_bytes()
+    page.evaluate("window.kaTest.failPreferences = ['view']")
+    page.get_by_role("button", name="小地图", exact=True).click()
+    menu(page, "立即备份")
+    warning = heading_dialog(page, "无法保存浏览状态")
+    warning.get_by_role("button", name="取消备份", exact=True).click()
+    assert not list(snapshots.glob("*/manifest.json"))
+    assert view_path.read_bytes() == saved_view
+    menu(page, "立即备份")
+    warning.get_by_role("button", name="使用已保存的状态", exact=True).click()
+    expect(page.locator(".toast")).to_contain_text("使用了此前保存的浏览状态")
+    previous, = snapshots.glob("*/manifest.json")
+    assert (previous.parent / "state" / "session.json").read_bytes() == saved_view
+
+    menu(page, "立即备份")
+    expect(warning).to_be_visible()
+    page.evaluate("window.kaTest.failPreferences = []")
+    warning.get_by_role("button", name="重试保存", exact=True).click()
+    expect(page.locator(".toast")).to_have_text("手动备份已完成")
+    latest, = set(snapshots.glob("*/manifest.json")) - {previous}
+    snapshot_view = latest.parent / "state" / "session.json"
+    assert json.loads(snapshot_view.read_bytes())["showMinimap"] is True
+    assert snapshot_view.read_bytes() == view_path.read_bytes()
+    print("Atomic settings apply and reopen, manual backup cancel, saved view and retry passed", flush=True)
+
+
 def check_mastery_theme(page, base):
     folder = base / "mastery-colors"
     seed(page, folder)
@@ -1002,6 +1119,59 @@ def check_navigation(page, base):
     print("Minimap click/drag, all layouts, saved preference, ancestry path, keyboard reveal and search pagination passed", flush=True)
 
 
+def check_ranked_search_and_fallback(page, base):
+    folder = base / "search"
+    folder.mkdir()
+    source = folder.with_suffix(".json")
+    root = {"name": "专题", "description": "专题根节点说明", "tags": ["根标签"]}
+    matches = {"name": "小专题总览", "children": [
+        {"name": "备注", "description": "按专题整理"}, {"name": "专题入门"}]}
+    nested = {"type": "folder", "value": {"name": "算法", "items": [
+        {"type": "folder", "value": {"name": "练习", "items": [{"type": "tree", "value": {"root": root}}]}}]}}
+    write_json(source, packet("workspace", {"name": "目录导航", "items": [
+        {"type": "tree", "value": {"root": matches}}, nested,
+        {"type": "folder", "value": {"name": "专题", "items": []}}]}))
+    prepare_picks(page, source, folder)
+    page.get_by_role("button", name="从 JSON 创建工作区").click()
+    heading_dialog(page, "从 JSON 创建工作区").get_by_role("button", name="选择目录并导入").click()
+    expect(node(page, "小专题总览")).to_be_visible()
+
+    def search():
+        page.keyboard.press("Control+f")
+        return heading_dialog(page, "搜索知识")
+
+    dialog = search()
+    keyword = dialog.get_by_role("textbox", name="搜索关键词")
+    results = dialog.locator(".result")
+    keyword.fill("专题")
+    expect(results.locator(".result-name")).to_have_text(["专题", "专题", "专题入门", "小专题总览", "备注"])
+    assert set(results.locator(".result-kind").all_text_contents()[:2]) == {"知识树", "文件夹"}
+    exact_tree = results.filter(has=page.locator(".result-snippet", has_text="专题根节点说明"))
+    expect(exact_tree.locator(".result-kind")).to_have_text("知识树")
+    dialog.get_by_role("combobox", name="标签").select_option("根标签")
+    expect(results.locator(".result-kind")).to_have_text(["节点"])
+    dialog.get_by_role("combobox", name="标签").select_option("")
+    keyword.fill("根节点说明")
+    expect(results.locator(".result-kind")).to_have_text(["节点"])
+    keyword.press("Enter")
+    expect(node(page, "专题")).to_be_focused()
+
+    def delete_directory(title):
+        page.locator(f'.directory-entry[title="{title}"]').click(button="right")
+        page.get_by_role("menuitem", name="删除", exact=True).click()
+        heading_dialog(page, f"删除「{title}」？").get_by_role("button", name="删除", exact=True).click()
+        expect(page.locator(".folder-page h1")).to_have_text("算法")
+        expect(page.locator('.directory-entry[title="算法"]')).to_have_attribute("aria-current", "page")
+
+    delete_directory("练习")
+    undo(page)
+    exercise = page.locator('.directory-entry[title="练习"]')
+    exercise.click()
+    expect(page.locator(".folder-page h1")).to_have_text("练习")
+    delete_directory("练习")
+    print("Ranked search, root-title deduplication, and nearest surviving directory passed", flush=True)
+
+
 def check_persistence(page, base):
     folder = base / "persistent"
     seed(page, folder)
@@ -1068,6 +1238,8 @@ CASES = {
     "display": check_display, "persistence": check_persistence, "navigation": check_navigation, "mastery": check_mastery,
     "mastery-commands": check_mastery_commands, "mastery-theme": check_mastery_theme,
     "hierarchy": check_hierarchy, "breadcrumb-formula": check_breadcrumb_formula,
+    "followup-edits": check_followup_edits, "preferences-and-backup": check_preferences_and_backup,
+    "ranked-search-and-fallback": check_ranked_search_and_fallback,
 }
 
 

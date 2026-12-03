@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { descendants, indexContent, nodePath, type Content, type Direction, type Id, type Index, type Parent, type Target } from './model'
+import { descendants, directoryPath, indexContent, nodePath, type Content, type Direction, type Id, type Index, type Parent, type Target } from './model'
 import { validateTheme } from './exchange'
 import { light, type Theme } from './theme'
 import type { ContentChange, ContentPatch } from './changes'
@@ -63,8 +63,12 @@ export function cleanView(raw: unknown, index: Index, fallback?: Index): View {
   if (!object(raw)) return structuredClone(defaultView)
   const folders = (id: Id) => index.items.get(id)?.kind === 'folder'
   const trees = (id: Id) => index.items.get(id)?.kind === 'tree'
-  const folder = typeof raw.folder === 'string' && folders(raw.folder) ? raw.folder : null
   const tree = typeof raw.tree === 'string' && trees(raw.tree) ? raw.tree : null
+  const previousTree = typeof raw.tree === 'string' ? fallback?.items.get(raw.tree) : undefined
+  const requestedFolder = tree ? index.items.get(tree)!.parentId : previousTree?.kind === 'tree' ? previousTree.parentId
+    : typeof raw.folder === 'string' ? raw.folder : null
+  const folder = requestedFolder && folders(requestedFolder) ? requestedFolder
+    : fallback ? directoryPath(fallback, requestedFolder).reverse().find(item => folders(item.id))?.id ?? null : null
   const result: View = {
     folder, tree, openFolders: [...new Set(ids(raw.openFolders).filter(folders))],
     left: finite(raw.left) ? range(raw.left, 176, 420) : defaultView.left,
@@ -154,7 +158,7 @@ export const api = {
   session: (action: 'open' | 'create' | 'close' | 'standalone', path?: string, name?: string, source?: string, patch?: ContentPatch) =>
     invoke<Session | null>('session', { action, path, name, source, patch }),
   save: (session: Session, patch: ContentPatch) => invoke<string>('save_content', { token: session.token, patch, revision: session.revision }),
-  preferences: (session: Session, kind: 'view' | 'settings' | 'theme', data: unknown) =>
+  preferences: (session: Session, kind: 'view' | 'configuration' | 'theme', data: unknown) =>
     invoke<void>('save_preferences', { token: session.token, kind, data }),
   backups: <T>(session: Session, kind: 'auto' | 'manual' | 'protected' | 'list' | 'restore', source?: string) =>
     invoke<T>('backups', { token: session.token, kind, source }),

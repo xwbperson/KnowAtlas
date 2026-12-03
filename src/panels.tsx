@@ -110,7 +110,7 @@ function DescriptionEditor({ id, value, controller }: { id: Id; value: string; c
       if ((event.nativeEvent as InputEvent).isComposing && !composing.current) composition(true)
       controller.updateDraft('description', id, event.currentTarget.value)
     }}
-    onBlur={() => void controller.flushDrafts()} />
+    onBlur={() => void controller.finishEditing()} />
 }
 
 export function Inspector({ node, index, controller, selection, colors, changeMastery }: {
@@ -129,7 +129,7 @@ export function Inspector({ node, index, controller, selection, colors, changeMa
   const tags = controller.getTags(node)
   const labels = [...index.labels.keys()].filter(label => !tags.includes(label)).sort((a, b) => a.localeCompare(b, 'zh-CN'))
   const finishName = () => {
-    void controller.flushDrafts().then(result => { if (result) setNameEditing(false) })
+    void controller.finishEditing().then(result => { if (result) setNameEditing(false) })
   }
   return <div className="inspector-content">
     <div className="field">
@@ -147,7 +147,7 @@ export function Inspector({ node, index, controller, selection, colors, changeMa
     <div className="field">
       <div className="label-row"><label htmlFor={editing ? 'node-description' : 'description-preview'}>说明</label>
         <button className="text-button" onClick={() => {
-          if (editing) void controller.flushDrafts().then(done => { if (done) setEditing(false) })
+          if (editing) void controller.finishEditing().then(done => { if (done) setEditing(false) })
           else setEditing(true)
         }}>{editing ? '预览' : '编辑'}</button>
       </div>
@@ -197,6 +197,12 @@ function matchedSnippet(text: string, query: string) {
     + (offset + query.length + 54 < text.length ? '…' : '')
 }
 
+function searchSnippet(node: Node | undefined, query: string) {
+  if (!node) return ''
+  const tags = node.tags.join(' · ')
+  return query ? matchedSnippet(node.description, query) || matchedSnippet(tags, query) : tags
+}
+
 export function SearchPanel({ index, view, go }: { index: Index; view: View; go(target: Target): void }) {
   const [query, setQuery] = useState('')
   const [committed, setCommitted] = useState('')
@@ -217,32 +223,47 @@ export function SearchPanel({ index, view, go }: { index: Index; view: View; go(
     const inFolder = scope === 'folder' && selectedFolder ? new Set([selectedFolder, ...descendants(index.directory, selectedFolder).map(item => item.id)]) : null
     const inTree = scope === 'tree' ? view.tree : null
     const canSee = (id: Id) => (!inFolder || inFolder.has(id)) && (scope !== 'tree' || inTree === id)
-    const results: Target[] = []
+    const rankTitle = (name: string) => {
+      const title = name.toLocaleLowerCase()
+      if (title === committed) return 0
+      if (title.startsWith(committed)) return 1
+      return title.includes(committed) ? 2 : -1
+    }
+    const ranked: Target[][] = [[], [], [], []]
     if (!tag) {
       for (const item of index.items.values()) {
-        if (!canSee(item.id) || !item.name.toLocaleLowerCase().includes(committed)) continue
-        results.push({ type: item.kind, id: item.id })
+        if (!canSee(item.id)) continue
+        const rank = rankTitle(item.name)
+        if (rank >= 0) ranked[rank].push({ type: item.kind, id: item.id })
       }
     }
     for (const node of index.nodes.values()) {
       if (!canSee(node.treeId) || (tag && !node.tags.includes(tag))) continue
-      if (committed && ![node.name, node.description, ...node.tags].some(value => value.toLocaleLowerCase().includes(committed))) continue
-      results.push({ type: 'node', id: node.id })
+      const rank = committed ? rankTitle(node.name) : -1
+      if (rank >= 0) {
+        // A tree and its root share one title. Root-only matches still open the node.
+        if (!tag && index.items.get(node.treeId)?.rootId === node.id) continue
+        ranked[rank].push({ type: 'node', id: node.id })
+      } else if (!committed || node.description.toLocaleLowerCase().includes(committed)
+        || node.tags.some(value => value.toLocaleLowerCase().includes(committed))) {
+        ranked[3].push({ type: 'node', id: node.id })
+      }
     }
-    return results
+    return ranked.flat()
   }, [index, selectedFolder, view.tree, scope, committed, tag])
   const rows = useMemo(() => matches.slice(0, limit).map(target => {
     if (target.type !== 'node') {
       const item = index.items.get(target.id)!
-      return { target, name: item.name, path: directoryPath(index, item.parentId).map(item => item.name).join(' / '), snippet: '' }
+      const root = item.rootId ? index.nodes.get(item.rootId) : undefined
+      return { target, name: item.name, path: directoryPath(index, item.parentId).map(item => item.name).join(' / '),
+        snippet: searchSnippet(root, committed) }
     }
     const node = index.nodes.get(target.id)!
     const tree = index.items.get(node.treeId)!
     const folders = directoryPath(index, tree.parentId).map(item => item.name)
     const branch = nodePath(index, node.id).slice(0, -1).map(node => node.name)
-    const tags = node.tags.join(' · ')
     return { target, name: node.name, path: [...folders, ...(branch.length ? branch : [tree.name])].join(' / '),
-      snippet: committed ? matchedSnippet(node.description, committed) || matchedSnippet(tags, committed) : tags }
+      snippet: searchSnippet(node, committed) }
   }), [index, matches, limit, committed])
   function focusResult(row: number) {
     list.current?.querySelectorAll<HTMLButtonElement>('.result')[row]?.focus()

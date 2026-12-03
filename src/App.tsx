@@ -181,7 +181,7 @@ export default function App() {
       if (target.type === 'node') showNode(target.id)
       await nameDialog('重命名', object.name, async value => { await ctl.command((_data, fresh) => rename(fresh, target, value)) })
       if (target.type === 'node') requestAnimationFrame(() => canvas.current?.focus())
-    })
+    }, { whenBusy: 'edit' })
   }
 
   function changeMastery(id: Id, value: Mastery) {
@@ -191,10 +191,18 @@ export default function App() {
         await save()
       } catch (error) {
         const level = masteryLevel(value)
-        await ctl.ask({ title: '无法保存掌握程度', body: <p>将节点设为「{level.label}」失败。{message(error)}</p>,
-          confirm: '重试保存', apply: save })
+        return (await ctl.ask({ title: '无法保存掌握程度', body: <p>将节点设为「{level.label}」失败。{message(error)}</p>,
+          confirm: '重试保存', apply: save })) === 'confirm'
       }
     }, { whenBusy: 'edit' })
+  }
+
+  function changeHistory(action: 'undo' | 'redo') {
+    void ctl.run(() => ctl.undo(action), { whenBusy: 'edit' })
+  }
+
+  function saveNow() {
+    void ctl.run(async () => { await ctl.flushView() })
   }
 
   function deleteTarget(target: Target) {
@@ -328,7 +336,7 @@ export default function App() {
         const value = current()
         await ctl.ask({ title: '预览导入的主题', confirm: '应用主题',
           body: <ThemePanel theme={exchange.payload} settings={value.settings} previewOnly unknown={exchange.unknown} onChange={() => {}} />,
-          apply: async () => { await ctl.settings('theme', exchange.payload); ctl.notify('主题已应用') } })
+          apply: async () => { await ctl.settings({ theme: exchange.payload }); ctl.notify('主题已应用') } })
         return
       }
       const existing = create ? emptyIndex : getIndex()
@@ -401,9 +409,17 @@ export default function App() {
 
   function manualBackup() {
     void ctl.run(async () => {
-      await ctl.flushView()
+      let error = await ctl.flushView()
+      while (error) {
+        const choice = await ctl.ask({ title: '无法保存浏览状态',
+          body: <><p>{error}</p><p>可以重试保存最新浏览状态，也可以用磁盘上已保存的状态备份。</p></>,
+          confirm: '重试保存', third: '使用已保存的状态', cancel: '取消备份' })
+        if (choice === 'cancel') return
+        if (choice === 'third') break
+        error = await ctl.flushView()
+      }
       await api.backups(current(), 'manual')
-      ctl.notify('手动备份已完成')
+      ctl.notify(error ? '手动备份已完成，使用了此前保存的浏览状态' : '手动备份已完成')
     }, { indicator: true })
   }
 
@@ -454,8 +470,9 @@ export default function App() {
           onError={error => { invalid = error }} />,
         apply: async () => {
           if (invalid) throw new Error(invalid)
-          if (JSON.stringify(value.theme) !== JSON.stringify(chosen.theme)) await ctl.settings('theme', chosen.theme)
-          if (JSON.stringify(value.settings) !== JSON.stringify(chosen.settings)) await ctl.settings('settings', chosen.settings)
+          if (JSON.stringify(value.theme) !== JSON.stringify(chosen.theme) || JSON.stringify(value.settings) !== JSON.stringify(chosen.settings)) {
+            await ctl.settings(chosen)
+          }
         },
       })
     })
@@ -632,7 +649,7 @@ export default function App() {
     const lower = key.toLowerCase()
     let action: (() => void) | undefined
     if (event.ctrlKey && lower === 'f') action = search
-    else if (event.ctrlKey && lower === 's') action = () => void ctl.run(ctl.flushView)
+    else if (event.ctrlKey && lower === 's') action = saveNow
     else if (text) return
     else if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && /^Digit[0-4]$/.test(event.code)) {
       if (node && !unselected && element?.closest('.canvas') && !element.closest('.canvas-controls')) {
@@ -640,7 +657,7 @@ export default function App() {
         action = () => { if (!event.repeat) changeMastery(node.id, value) }
       }
     }
-    else if (event.ctrlKey && (lower === 'z' || lower === 'y')) action = () => void ctl.run(() => ctl.undo(lower === 'y' || event.shiftKey ? 'redo' : 'undo'))
+    else if (event.ctrlKey && (lower === 'z' || lower === 'y')) action = () => changeHistory(lower === 'y' || event.shiftKey ? 'redo' : 'undo')
     else if (event.ctrlKey && (lower === 'c' || lower === 'x') && selected) action = () => copy(selected, lower === 'c' ? 'copy' : 'cut')
     else if (event.ctrlKey && lower === 'v') action = () => paste(canvasFocus ? node?.id ?? tree?.rootId ?? null : folder, canvasFocus ? 'node' : 'directory')
     else if (event.ctrlKey && key === '0' && tree) action = () => canvas.current?.reset()
@@ -735,9 +752,9 @@ export default function App() {
             </div>
             <div className="spacer" />
             <button className="icon" disabled={!ctl.screen.history.undo.length && ctl.save.kind === 'saved'}
-              aria-label="撤销" title="撤销 (Ctrl+Z)" onClick={() => void ctl.run(() => ctl.undo('undo'))}><Undo2 /></button>
+              aria-label="撤销" title="撤销 (Ctrl+Z)" onClick={() => changeHistory('undo')}><Undo2 /></button>
             <button className="icon" disabled={!ctl.screen.history.redo.length} aria-label="重做" title="重做 (Ctrl+Y)"
-              onClick={() => void ctl.run(() => ctl.undo('redo'))}><Redo2 /></button>
+              onClick={() => changeHistory('redo')}><Redo2 /></button>
             {tree && <button className="icon" aria-label="画布菜单" title="画布菜单" onClick={event => canvasMenu(event, null)}><Ellipsis /></button>}
             {browser.hideRight && <button className="icon" title="显示节点属性" aria-label="显示节点属性"
               onClick={() => ctl.view(view => ({ ...view, hideRight: false }))}><PanelRight /></button>}
@@ -767,7 +784,7 @@ export default function App() {
         <span className={'save-indicator ' + ctl.save.kind} role="status" title={ctl.save.error}>
           {ctl.save.kind === 'saved' ? <Check size={14} /> : ctl.save.kind === 'failed' ? <CircleAlert size={14} /> : <span className="status-dot" />}{saveText}</span>
         {ctl.save.kind === 'failed' && <>
-          <button className="text-button" onClick={() => void ctl.run(ctl.flushView)}>重试或放弃</button>
+          <button className="text-button" onClick={saveNow}>重试或放弃</button>
           <span className="status-error" title={ctl.save.error}>{ctl.save.error}</span>
         </>}
         {ctl.viewNotice && <span className="status-error" title={ctl.viewNotice}>{ctl.viewNotice}</span>}

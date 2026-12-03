@@ -17,6 +17,7 @@ const IDENTITY: &str = "workspace.json";
 const DATABASE: &str = "data/knowledge.db";
 const SETTINGS: &str = "config/settings.json";
 const THEME: &str = "config/theme.json";
+const THEME_SETTINGS: &str = "workspaceSettings";
 const STATE: &str = "state/session.json";
 const FILES: [&str; 5] = [DATABASE, IDENTITY, SETTINGS, THEME, STATE];
 const LOCK: &str = ".workspace.lock";
@@ -166,6 +167,20 @@ fn object(root: &Path, relative: &str) -> Result<Value> {
     Ok(value)
 }
 
+fn configuration(root: &Path) -> Result<(Value, Value)> {
+    let mut theme = object(root, THEME)?;
+    let legacy_settings = object(root, SETTINGS)?;
+    let settings = theme
+        .as_object_mut()
+        .unwrap()
+        .remove(THEME_SETTINGS)
+        .unwrap_or(legacy_settings);
+    if !settings.is_object() {
+        return Err(err("工作区偏好必须是 JSON 对象"));
+    }
+    Ok((theme, settings))
+}
+
 fn atomic_file(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     let parent = path
         .parent()
@@ -288,8 +303,7 @@ fn verify_files(root: &Path, manifest: &Manifest) -> Result<()> {
     if identity.id != manifest.workspace_id || revision != manifest.revision {
         return Err(err("备份工作区身份或内容修订不符"));
     }
-    object(root, SETTINGS)?;
-    object(root, THEME)?;
+    configuration(root)?;
     object(root, STATE)?;
     Ok(())
 }
@@ -714,8 +728,7 @@ impl Workspace {
             let check = content::open(&database)?;
             let _: i64 = check.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
         }
-        object(&root, SETTINGS)?;
-        object(&root, THEME)?;
+        configuration(&root)?;
         safe_path(&root, STATE)?;
         let (revision, data) = content::prepare_active(&database, identity.id)?;
         let conn = content::open(&database)?;
@@ -738,6 +751,7 @@ impl Workspace {
             .conn
             .as_ref()
             .ok_or_else(|| err("请关闭并重新打开工作区，检查恢复事务"))?;
+        let (theme, settings) = configuration(&self.root)?;
         let (view, warning) = match object(&self.root, STATE) {
             Ok(view) => (view, None),
             Err(error) => (
@@ -751,8 +765,8 @@ impl Workspace {
             token: self.token.clone(),
             content: self.data.clone(),
             revision: content::revision(conn)?,
-            theme: object(&self.root, THEME)?,
-            settings: object(&self.root, SETTINGS)?,
+            theme,
+            settings,
             view,
             warning,
         })
@@ -766,20 +780,26 @@ impl Workspace {
         content::write(conn, &mut self.data, patch, expected)
     }
 
-    pub fn preferences(&mut self, kind: &str, data: Value) -> Result<()> {
+    pub fn preferences(&mut self, kind: &str, mut data: Value) -> Result<()> {
         if self.conn.is_none() {
             return Err(err("工作区暂不可写"));
         }
         if !data.is_object() {
             return Err(err("配置必须是 JSON 对象"));
         }
-        let path = match kind {
-            "theme" => THEME,
-            "settings" => SETTINGS,
-            "view" => STATE,
+        let (mut theme, settings) = match kind {
+            "view" => return write_json(&safe_path(&self.root, STATE)?, &data),
+            "theme" => (data, configuration(&self.root)?.1),
+            "configuration" => (data["theme"].take(), data["settings"].take()),
             _ => return Err(err("未知配置类别")),
         };
-        write_json(&safe_path(&self.root, path)?, &data)
+        if !theme.is_object() || !settings.is_object() {
+            return Err(err("主题和工作区偏好必须是 JSON 对象"));
+        }
+        // Commit the effective pair with one atomic replacement. Keep the
+        // separate settings file as the fallback for existing v2 snapshots.
+        theme[THEME_SETTINGS] = settings;
+        write_json(&safe_path(&self.root, THEME)?, &theme)
     }
 
     pub fn export(&self, path: &Path, data: &[u8], overwrite: bool) -> Result<()> {

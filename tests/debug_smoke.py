@@ -71,7 +71,7 @@ def instrument(page):
     # File selections and explicit fault injection are substituted at the WebView edge.
     # Database, restore, backup and preferences use the unmodified Rust commands.
     page.evaluate("""() => {
-        window.kaTest = { picks: [], nativePicks: [], fail: '', delay: 0, viewDelay: 0, completed: [], inflight: [] }
+        window.kaTest = { picks: [], nativePicks: [], fail: '', delay: 0, failPreferences: [], viewDelay: 0, completed: [], inflight: [] }
         const nativeFetch = window.fetch.bind(window)
         window.fetch = (url, options) => {
             const address = new URL(String(url), location.href)
@@ -82,22 +82,27 @@ def instrument(page):
                         headers: { 'Content-Type': 'application/json', 'Tauri-Response': 'ok' },
                     }))
                 }
-                if (command === 'save_content' && window.kaTest.fail) {
-                    return Promise.resolve(new Response(window.kaTest.fail, {
-                        headers: { 'Content-Type': 'text/plain', 'Tauri-Response': 'error' },
-                    }))
-                }
-                if (command === 'save_content' && window.kaTest.delay) {
+                if (command === 'save_content' && (window.kaTest.delay || window.kaTest.fail)) {
                     const delay = window.kaTest.delay
                     window.kaTest.delay = 0
-                    return nativeFetch(url, options).then(response => new Promise(done =>
-                        setTimeout(() => done(response), delay)))
+                    const response = window.kaTest.fail ? Promise.resolve(new Response(window.kaTest.fail, {
+                        headers: { 'Content-Type': 'text/plain', 'Tauri-Response': 'error' },
+                    })) : nativeFetch(url, options)
+                    return delay ? response.then(value => new Promise(done => setTimeout(() => done(value), delay))) : response
                 }
-                if (command === 'save_preferences' && window.kaTest.viewDelay && JSON.parse(options.body).kind === 'view') {
-                    const delay = window.kaTest.viewDelay
-                    window.kaTest.viewDelay = 0
-                    return nativeFetch(url, options).then(response => new Promise(done =>
-                        setTimeout(() => done(response), delay)))
+                if (command === 'save_preferences') {
+                    const { kind } = JSON.parse(options.body)
+                    if (window.kaTest.failPreferences.includes(kind)) {
+                        return Promise.resolve(new Response('测试配置写入失败', {
+                            headers: { 'Content-Type': 'text/plain', 'Tauri-Response': 'error' },
+                        }))
+                    }
+                    if (kind === 'view' && window.kaTest.viewDelay) {
+                        const delay = window.kaTest.viewDelay
+                        window.kaTest.viewDelay = 0
+                        return nativeFetch(url, options).then(response => new Promise(done =>
+                            setTimeout(() => done(response), delay)))
+                    }
                 }
             }
             if (address.hostname !== 'ipc.localhost') return nativeFetch(url, options)
