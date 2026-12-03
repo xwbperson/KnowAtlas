@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { editDescription, editTags, indexContent, nameOf, rename, type Content, type Id, type Index, type Node } from './model'
-import { api, cleanSession, cleanView, message, nextHistory, record, type History, type Session, type View } from './store'
+import { api, cleanSession, cleanView, message, nextHistory, record, type History, type LatestBackup, type Session, type View } from './store'
 import { applyContentPatch, contentPatch, diffContent, type ContentPatch } from './changes'
 
 export interface Dialog {
@@ -9,6 +9,7 @@ export interface Dialog {
   confirm?: string
   cancel?: string
   third?: string
+  secondary?: { label: string; apply(form: FormData): Promise<string | void> }
   danger?: boolean
   apply?(form: FormData): Promise<void> | void
 }
@@ -34,6 +35,8 @@ export function useController() {
   const [notice, note] = useState('')
   const [viewNotice, setViewNotice] = useState('')
   const [backupNotice, setBackupNotice] = useState('')
+  const [latestBackup, setLatestBackup] = useState<LatestBackup | null>()
+  const backupRead = useRef(0)
   const [draftVersion, redrawDrafts] = useState(0)
   const active = useRef(false)
   const deferred = useRef<PendingRun | undefined>(undefined)
@@ -76,6 +79,7 @@ export function useController() {
     setSave({ kind: 'saved' })
     setViewNotice('')
     setBackupNotice('')
+    setLatestBackup(undefined)
     const cleaned = incoming ? cleanSession(incoming) : null
     publish(cleaned, history)
     if (cleaned?.warning) setViewNotice(cleaned.warning)
@@ -342,16 +346,36 @@ export function useController() {
     if (latest?.token === current.token) publish({ ...latest, ...data })
   }
 
+  async function refreshBackup(session: Session) {
+    const request = ++backupRead.current
+    const current = () => state.current.current?.token === session.token && request === backupRead.current
+    try {
+      const latest = await api.backups<LatestBackup | null>(session, 'latest')
+      if (current()) setLatestBackup(latest)
+    } catch (error) {
+      if (current()) setBackupNotice('无法读取最近备份。' + message(error))
+    }
+  }
+
+  async function createBackup(session: Session, kind: 'manual' | 'protected') {
+    await api.backups(session, kind)
+    if (state.current.current?.token === session.token) void refreshBackup(session)
+  }
+
   useEffect(() => {
-    const token = screen.current?.token
-    if (!token) return
+    if (!screen.current) return
+    const token = screen.current.token
+    void refreshBackup(screen.current)
     let ready = true
     async function check() {
       const session = state.current.current
       if (!ready || active.current || !session || session.token !== token) return
       try {
         const status = await api.backups<string | null>(session, 'auto')
-        if (status && ready) setBackupNotice(status)
+        if (status && ready) {
+          setBackupNotice(status)
+          void refreshBackup(session)
+        }
       } catch (error) { if (ready) setBackupNotice(message(error)) }
     }
     const first = setTimeout(check, 1200)
@@ -362,7 +386,7 @@ export function useController() {
   const saveState: SaveState = writingContent ? { kind: 'saving' }
     : queuedEdits.current.length && save.kind === 'saved' ? { kind: 'pending' } : save
   return { screen, state, busy, dialog, save: saveState, notice, viewNotice, backupNotice, notify, ask, install, view, flushView,
-    command, undo, run, settings, updateDraft, getDraft, getTags, updateTag, discard, compose, finishEditing }
+    command, undo, run, settings, latestBackup, createBackup, updateDraft, getDraft, getTags, updateTag, discard, compose, finishEditing }
 }
 
 export type Controller = ReturnType<typeof useController>

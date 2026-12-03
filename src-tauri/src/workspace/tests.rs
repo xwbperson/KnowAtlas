@@ -289,6 +289,43 @@ impl Workspace {
 }
 
 #[test]
+fn external_copy_preserves_the_selected_snapshot_and_checks_existing_destinations() {
+    let folder = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(folder.path().into(), "外部备份").unwrap();
+    assert!(ws.backups("latest", None).unwrap().is_null());
+    edit(&mut ws, "第一版");
+    let (first, original) = ws.snapshot("manual").unwrap();
+    edit(&mut ws, "第二版");
+    let (second, newer) = ws.snapshot("manual").unwrap();
+    assert_eq!(
+        ws.backups("latest", None).unwrap()["revision"],
+        newer.revision
+    );
+    let target = ws.copy_backup(first.clone(), disk.path().into()).unwrap();
+    assert_eq!(verify_published_snapshot(&target).unwrap(), original);
+    compare(&first, &target);
+    assert_eq!(
+        ws.copy_backup(first.clone(), disk.path().into()).unwrap(),
+        target
+    );
+    assert!(ws.copy_backup(first.clone(), target.clone()).is_err());
+    assert!(ws.copy_backup(first.clone(), first.clone()).is_err());
+
+    fs::write(target.join(STATE), b"damaged copy").unwrap();
+    assert!(ws.copy_backup(first.clone(), disk.path().into()).is_err());
+    assert_eq!(fs::read(target.join(STATE)).unwrap(), b"damaged copy");
+    assert_eq!(verify_published_snapshot(&first).unwrap(), original);
+    fs::write(second.join(STATE), b"damaged source").unwrap();
+    assert!(ws.copy_backup(second, disk.path().into()).is_err());
+    assert_eq!(
+        ws.backups("latest", None).unwrap()["revision"],
+        original.revision
+    );
+    assert_eq!(fs::read_dir(disk.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn snapshots_track_revisions_and_never_accept_other_workspaces() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
@@ -490,11 +527,15 @@ fn json_export_preserves_live_and_external_backup_metadata() {
         backup.join(STATE),
     ] {
         let prior = fs::read(&managed).unwrap();
-        assert!(workspace.export(&managed, b"{}", true).is_err());
+        assert!(workspace
+            .export(&managed, b"{}", true, ExportFormat::Json)
+            .is_err());
         assert_eq!(fs::read(managed).unwrap(), prior);
     }
     let outside = folder.path().join("workspace.json");
-    workspace.export(&outside, b"{}", false).unwrap();
+    workspace
+        .export(&outside, b"{}", false, ExportFormat::Json)
+        .unwrap();
     assert_eq!(fs::read(outside).unwrap(), b"{}");
 }
 

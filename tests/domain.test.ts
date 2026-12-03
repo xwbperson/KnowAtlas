@@ -8,9 +8,71 @@ import { addItem, addNode, copyInto, editMastery, indexContent, move, nameOf, re
 import { branchCollapse, cleanView, defaultView, nextHistory, record, type History } from '../src/store'
 import { light } from '../src/theme'
 import { applyContentPatch, contentPatch, diffContent } from '../src/changes'
+import { appendOutline, markdownOutline, parseOutline } from '../src/outline'
+import { scopeContents, searchContent, type SearchScope } from '../src/search'
 
 const empty = (): Content => ({ items: [], nodes: [] })
 const wrapped = (kind: string, payload: unknown) => JSON.stringify({ format: 'KnowAtlas', formatVersion: 1, kind, payload })
+
+test('indented outlines validate sibling names and append one ordered forest', () => {
+  const data = empty()
+  const index = indexContent(data)
+  const root = addItem(data, index, 'tree', null, '树').rootId!
+  addNode(data, index, root, 'Café')
+  const before = structuredClone(data)
+  for (const outline of ['已读\nCafe\u0301', 'A\n  B\n    C\n   D', 'A\n  重名\n  重名', 'A\n  - ']) {
+    assert.throws(() => appendOutline(data, index, root, outline), /第 \d+ 行/)
+    assert.deepEqual(data, before)
+  }
+  const source = '    - 微积分 $I$\r\n\t\t1. 定义\n\t\t\t示例\n\n\t\t2. 定理\n    - 线性代数\n        定义'
+  assert.deepEqual(parseOutline(source).rows.map(r => r.depth), [0, 1, 2, 1, 0, 1])
+  const { count, first } = appendOutline(data, index, root, source)
+  assert.equal(count, 6)
+  assert.deepEqual(index.children.get(first)!.map(n => n.name), ['定义', '定理'])
+  assert(data.nodes.slice(before.nodes.length).every(n => n.mastery === null))
+  const change = diffContent(before, data)
+  assert.deepEqual(applyContentPatch(data, contentPatch(change, 'before')), before)
+  const entry = index.nodes.get(first)!
+  entry.description = '行内 $\\alpha_n$\n$$\nf(x) = x^2\n$$'
+  entry.tags = ['数学', '复习']
+  entry.mastery = 2
+  const md = markdownOutline(index, first)
+  assert(md.startsWith('# 微积分 $I$\n\n掌握程度：L2 · 基本理解　·　标签：数学、复习'))
+  assert(md.includes('> 行内 $\\alpha_n$\n> $$\n> f(x) = x^2\n> $$'))
+  assert(md.includes('\n- 定义\n') && md.includes('\n  - 示例\n') && !md.includes('线性代数'))
+  const special = addNode(data, index, first, '1. [定理] $\\text{a\\_b}$ #')
+  special.tags = ['分类[甲]', '标签<乙>']
+  const escaped = markdownOutline(index, first)
+  assert(escaped.includes('- 1\\. \\[定理\\] $\\text{a\\_b}$ \\#\n'))
+  assert(escaped.includes('标签：分类\\[甲\\]、标签\\<乙\\>'))
+})
+
+test('mastery results agree with statistics and compose with text, tags and scope', () => {
+  const data = empty(), index = indexContent(data)
+  const folder = addItem(data, index, 'folder', null, '课程')
+  const inner = addItem(data, index, 'folder', folder.id, '专题')
+  const tree = addItem(data, index, 'tree', inner.id, '甲')
+  const second = addItem(data, index, 'tree', folder.id, '乙')
+  const outside = addItem(data, index, 'tree', null, '丙')
+  const branch = addNode(data, index, tree.rootId!, '矩阵')
+  const leaf = addNode(data, index, branch.id, '子节点')
+  const other = addNode(data, index, second.rootId!, '另一分支')
+  const cross = addNode(data, index, outside.rootId!, '目录外')
+  for (const n of [index.nodes.get(tree.rootId!)!, branch, leaf, other, cross]) n.mastery = 2
+  leaf.description = '高斯消元'
+  leaf.tags = ['重点']
+  addNode(data, index, tree.rootId!, '未评级')
+  const location = { folder: folder.id, tree: tree.id, node: branch.id }
+  for (const scope of ['workspace', 'folder', 'tree', 'branch'] as SearchScope[]) {
+    const search = (term = '', tag = '') => searchContent(scopeContents(index, scope, location), term, tag, 2)
+    assert.equal(search().length, countMastery(scopeContents(index, scope, location).nodes)[2])
+    assert.deepEqual(search('高斯', '重点'), [{ type: 'node', id: leaf.id }])
+    assert(!search().some(hit => hit.id === tree.rootId))
+  }
+  assert.equal(searchContent(scopeContents(index, 'workspace', location), '', '', 2).length, 4)
+  assert.equal(searchContent(scopeContents(index, 'folder', location), '', '', 2).length, 3)
+  assert.equal(searchContent(scopeContents(index, 'tree', location), '', '', null).length, 1)
+})
 
 test('mastery is independent per node and survives copying and JSON exchange', () => {
   const data = empty()

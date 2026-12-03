@@ -22,6 +22,7 @@ export interface View {
   hideLeft: boolean
   hideRight: boolean
   showMinimap: boolean
+  showOutline: boolean
   trees: Record<Id, TreeView>
   window?: { x: number; y: number; width: number; height: number }
 }
@@ -42,14 +43,17 @@ export interface Session {
 export interface Backup {
   path: string
   createdAt?: string
+  revision?: string
   kind: 'auto' | 'manual' | 'protected'
   valid: boolean
   dataVersion?: number
   error?: string
 }
 
+export interface LatestBackup { createdAt: string; revision: string }
+
 export const defaultView: View = { folder: null, tree: null, openFolders: [], left: 246, right: 316,
-  hideLeft: false, hideRight: false, showMinimap: false, trees: {} }
+  hideLeft: false, hideRight: false, showMinimap: false, showOutline: false, trees: {} }
 export const defaultSettings: Settings = { layout: 'right', expandDepth: 2, appearance: 'light' }
 export const layoutNames: Record<Direction, string> = { right: '向右', left: '向左', both: '双向', down: '向下' }
 
@@ -73,7 +77,7 @@ export function cleanView(raw: unknown, index: Index, fallback?: Index): View {
     folder, tree, openFolders: [...new Set(ids(raw.openFolders).filter(folders))],
     left: finite(raw.left) ? range(raw.left, 176, 420) : defaultView.left,
     right: finite(raw.right) ? range(raw.right, 240, 480) : defaultView.right,
-    hideLeft: raw.hideLeft === true, hideRight: raw.hideRight === true, showMinimap: raw.showMinimap === true,
+    hideLeft: raw.hideLeft === true, hideRight: raw.hideRight === true, showMinimap: raw.showMinimap === true, showOutline: raw.showOutline === true,
     trees: {},
   }
   if (object(raw.window)) {
@@ -154,18 +158,20 @@ export function nextHistory(history: History, action: 'undo' | 'redo'): History 
 
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error)
 export const api = {
-  pick: (kind: 'directory' | 'import' | 'export', suggested?: string) => invoke<string | null>('pick', { kind, suggested }),
+  pick: (kind: 'directory' | 'backupDirectory' | 'import' | 'export' | 'markdown', suggested?: string) => invoke<string | null>('pick', { kind, suggested }),
   session: (action: 'open' | 'create' | 'close' | 'standalone', path?: string, name?: string, source?: string, patch?: ContentPatch) =>
     invoke<Session | null>('session', { action, path, name, source, patch }),
   save: (session: Session, patch: ContentPatch) => invoke<string>('save_content', { token: session.token, patch, revision: session.revision }),
   preferences: (session: Session, kind: 'view' | 'configuration' | 'theme', data: unknown) =>
     invoke<void>('save_preferences', { token: session.token, kind, data }),
-  backups: <T>(session: Session, kind: 'auto' | 'manual' | 'protected' | 'list' | 'restore', source?: string) =>
+  backups: <T>(session: Session, kind: 'auto' | 'manual' | 'protected' | 'list' | 'latest' | 'restore', source?: string) =>
     invoke<T>('backups', { token: session.token, kind, source }),
+  copyBackup: (session: Session, source: string, directory: string) =>
+    invoke<string>('copy_backup', { token: session.token, source, directory }),
   checkBackup: (source: string) => invoke<{ name: string; createdAt: string; dataVersion: number; workspaceId: Id }>('check_backup', { source }),
   read: (path: string) => invoke<string>('read_exchange', { path }),
-  write: (session: Session, path: string, data: string, overwrite: boolean) =>
-    invoke<void>('write_exchange', { token: session.token, path, data, overwrite }),
+  write: (session: Session, path: string, data: string, overwrite: boolean, format: 'json' | 'markdown') =>
+    invoke<void>('write_exchange', { token: session.token, path, data, overwrite, format }),
 }
 
 export type Focus = Target | null

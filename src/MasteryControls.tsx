@@ -78,7 +78,7 @@ export function MasteryFilterControl({ values, matched, colors, change }: {
   </div>
 }
 
-export function MasteryDistribution({ counts, colors }: { counts: MasteryCounts; colors: Colors }) {
+export function MasteryDistribution({ counts, colors, find }: { counts: MasteryCounts; colors: Colors; find(value: Mastery): void }) {
   const total = counts.reduce((sum, count) => sum + count, 0)
   const proficient = counts[3] + counts[4]
   const percentage = (count: number) => total ? (count / total * 100).toFixed(1) + '%' : '—'
@@ -94,7 +94,9 @@ export function MasteryDistribution({ counts, colors }: { counts: MasteryCounts;
     <table className="mastery-table">
       <thead><tr><th scope="col">等级</th><th scope="col">节点数</th><th scope="col">占全部节点</th></tr></thead>
       <tbody>{masteryLevels.map((level, i) => <tr key={level.key}>
-        <th scope="row"><MasterySwatch color={colors[level.key]} /> {level.mark} · {level.label}</th>
+        <th scope="row"><button type="button" className="text-button" onClick={() => find(level.value)}
+          aria-label={'查找' + (level.value ? level.mark + ' ' : '') + level.label + '的节点'}>
+          <MasterySwatch color={colors[level.key]} /> {level.mark} · {level.label}</button></th>
         <td>{counts[i]}</td><td>{percentage(counts[i])}</td>
       </tr>)}</tbody>
     </table>

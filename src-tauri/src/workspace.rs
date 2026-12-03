@@ -32,6 +32,14 @@ const SQLITE_SIDECARS: [&str; 3] = [
     "data/knowledge.db-journal",
 ];
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportFormat {
+    #[default]
+    Json,
+    Markdown,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Identity {
@@ -802,19 +810,29 @@ impl Workspace {
         write_json(&safe_path(&self.root, THEME)?, &theme)
     }
 
-    pub fn export(&self, path: &Path, data: &[u8], overwrite: bool) -> Result<()> {
+    pub fn export(
+        &self,
+        path: &Path,
+        data: &[u8],
+        overwrite: bool,
+        format: ExportFormat,
+    ) -> Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| err("请选择导出位置"))?;
         let file = path.file_name().ok_or_else(|| err("请输入导出文件名"))?;
+        let extension = match format {
+            ExportFormat::Json => "json",
+            ExportFormat::Markdown => "md",
+        };
         if file.to_string_lossy().contains(':')
             || !path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
         {
-            return Err(err("请选择 .json 导出文件"));
+            return Err(err(format!("请选择 .{extension} 导出文件")));
         }
         let destination = fs::canonicalize(parent)?.join(file);
         if protected_exchange_path(&destination, &self.root)
@@ -853,6 +871,54 @@ impl Workspace {
         let final_path = parent.join(id.to_string());
         fs::rename(candidate, &final_path)?;
         Ok((final_path, manifest))
+    }
+
+    pub fn copy_backup(&self, source: PathBuf, directory: PathBuf) -> Result<PathBuf> {
+        let source = fs::canonicalize(source)?;
+        let manifest = verify_published_snapshot(&source)?;
+        let group = if manifest.kind == "auto" {
+            "auto"
+        } else {
+            "manual"
+        };
+        let relative = format!("backups/{group}/{}", manifest.snapshot_id);
+        if manifest.workspace_id != self.identity.id
+            || source != fs::canonicalize(safe_path(&self.root, &relative)?)?
+        {
+            return Err(err("请选择当前工作区备份列表中的快照"));
+        }
+        let directory = fs::canonicalize(directory)?;
+        let target = safe_path(&directory, &format!("KnowAtlas-{}", manifest.snapshot_id))?;
+        if protected_exchange_path(&target, &self.root)
+            || directory
+                .ancestors()
+                .any(|p| p.join(MANIFEST).is_file() && p.join(IDENTITY).is_file())
+        {
+            return Err(err("请选择备份快照及工作区受管目录以外的存放位置"));
+        }
+        let check_existing = || -> Result<PathBuf> {
+            if verify_published_snapshot(&target).is_ok_and(|existing| existing == manifest) {
+                return Ok(target.clone());
+            }
+            Err(err("目标已存在同名文件或不同的副本，请选择其他目录"))
+        };
+        if target.try_exists()? {
+            return check_existing();
+        }
+        let temp = tempfile::Builder::new()
+            .prefix(".pending-")
+            .tempdir_in(&directory)?;
+        for file in FILES.into_iter().chain([MANIFEST]) {
+            atomic_copy(&safe_path(&source, file)?, &safe_path(temp.path(), file)?)?;
+        }
+        if verify_snapshot(temp.path())? != manifest {
+            return Err(err("备份副本与所选快照不一致"));
+        }
+        match fs::rename(temp.path(), &target) {
+            Ok(()) => Ok(target),
+            Err(_) if target.exists() => check_existing(),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn auto(&mut self) -> Result<Value> {
@@ -919,13 +985,33 @@ impl Workspace {
         match kind {
             "auto" => self.auto(),
             "manual" | "protected" => Ok(json!(self.snapshot(kind)?.0)),
+            "latest" => {
+                let mut candidates = backup_headers(&self.root, "manual")?;
+                candidates.extend(backup_headers(&self.root, "auto")?);
+                let mut valid: Vec<_> = candidates
+                    .into_iter()
+                    .filter_map(|(path, entry)| {
+                        let manifest = entry.ok()?;
+                        (manifest.workspace_id == self.identity.id).then_some((path, manifest))
+                    })
+                    .collect();
+                valid.sort_by(|a, b| b.1.created_at.cmp(&a.1.created_at));
+                for (path, manifest) in valid {
+                    if verify_files(&path, &manifest).is_ok() {
+                        return Ok(
+                            json!({ "createdAt": manifest.created_at, "revision": manifest.revision }),
+                        );
+                    }
+                }
+                Ok(Value::Null)
+            }
             "list" => {
                 let mut rows = Vec::new();
                 for group in ["auto", "manual"] {
                     for (path, result) in backup_entries(&self.root, group)? {
                         rows.push(match result {
                             Ok(m) => json!({ "path": path, "createdAt": m.created_at, "kind": m.kind,
-                                "dataVersion": m.data_version, "valid": m.workspace_id == self.identity.id }),
+                                "dataVersion": m.data_version, "revision": m.revision, "valid": m.workspace_id == self.identity.id }),
                             Err(error) => json!({ "path": path, "kind": group, "valid": false, "error": error.to_string() }),
                         });
                     }
@@ -968,6 +1054,19 @@ fn auto_covered(root: &Path, workspace: Uuid, revision: &str) -> Result<bool> {
 }
 
 fn backup_entries(root: &Path, group: &str) -> Result<Vec<(PathBuf, Result<Manifest>)>> {
+    Ok(backup_headers(root, group)?
+        .into_iter()
+        .map(|(path, header)| {
+            let checked = header.and_then(|manifest| {
+                verify_files(&path, &manifest)?;
+                Ok(manifest)
+            });
+            (path, checked)
+        })
+        .collect())
+}
+
+fn backup_headers(root: &Path, group: &str) -> Result<Vec<(PathBuf, Result<Manifest>)>> {
     let path = safe_path(root, &format!("backups/{group}"))?;
     if !path.exists() {
         return Ok(Vec::new());
@@ -980,12 +1079,14 @@ fn backup_entries(root: &Path, group: &str) -> Result<Vec<(PathBuf, Result<Manif
         };
         let checked = safe_path(root, &format!("backups/{group}/{id}"));
         let result = checked
-            .and_then(|path| verify_snapshot(&path))
+            .and_then(|path| read_json::<Manifest>(&safe_path(&path, MANIFEST)?))
             .and_then(|m| {
-                if m.snapshot_id == id {
+                if m.snapshot_id == id
+                    && (m.kind == group || (group == "manual" && m.kind == "protected"))
+                {
                     Ok(m)
                 } else {
-                    Err(err("快照标识不一致"))
+                    Err(err("快照标识或类型与所在目录不一致"))
                 }
             });
         found.push((entry.path(), result));

@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react'
 import { BookOpen, ChevronDown, ChevronRight, CircleHelp, Folder, GitFork, Plus, Search, X } from 'lucide-react'
 import { MathText } from './formula'
-import { countMastery, type Mastery } from './mastery'
+import { countMastery, masteryLevel, masteryLevels, type Mastery } from './mastery'
+import { scopeContents, searchContent, type SearchLocation, type SearchPreset, type SearchScope } from './search'
 import { MasteryDistribution, MasteryPicker } from './MasteryControls'
 import { descendants, directoryPath, nodePath, type Id, type Index, type Item, type Kind, type Node, type Parent, type Target } from './model'
 import type { Controller } from './controller'
@@ -203,11 +204,14 @@ function searchSnippet(node: Node | undefined, query: string) {
   return query ? matchedSnippet(node.description, query) || matchedSnippet(tags, query) : tags
 }
 
-export function SearchPanel({ index, view, go }: { index: Index; view: View; go(target: Target): void }) {
+export function SearchPanel({ index, location, preset, go }: {
+  index: Index; location: SearchLocation; preset?: SearchPreset; go(target: Target): void
+}) {
   const [query, setQuery] = useState('')
   const [committed, setCommitted] = useState('')
   const [tag, setTag] = useState('')
-  const [scope, setScope] = useState('workspace')
+  const [scope, setScope] = useState<SearchScope>(preset?.scope ?? 'workspace')
+  const [mastery, setMastery] = useState<Mastery | 'all'>(preset ? preset.mastery : 'all')
   const [limit, setLimit] = useState(50)
   const input = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLDivElement>(null)
@@ -216,41 +220,11 @@ export function SearchPanel({ index, view, go }: { index: Index; view: View; go(
     const timer = setTimeout(() => setCommitted(query.trim().toLocaleLowerCase()), 170)
     return () => clearTimeout(timer)
   }, [query])
-  useEffect(() => { setLimit(50) }, [committed, tag, scope])
-  const selectedFolder = view.tree ? index.items.get(view.tree)?.parentId ?? null : view.folder
-  const matches = useMemo(() => {
-    if (!committed && !tag) return []
-    const inFolder = scope === 'folder' && selectedFolder ? new Set([selectedFolder, ...descendants(index.directory, selectedFolder).map(item => item.id)]) : null
-    const inTree = scope === 'tree' ? view.tree : null
-    const canSee = (id: Id) => (!inFolder || inFolder.has(id)) && (scope !== 'tree' || inTree === id)
-    const rankTitle = (name: string) => {
-      const title = name.toLocaleLowerCase()
-      if (title === committed) return 0
-      if (title.startsWith(committed)) return 1
-      return title.includes(committed) ? 2 : -1
-    }
-    const ranked: Target[][] = [[], [], [], []]
-    if (!tag) {
-      for (const item of index.items.values()) {
-        if (!canSee(item.id)) continue
-        const rank = rankTitle(item.name)
-        if (rank >= 0) ranked[rank].push({ type: item.kind, id: item.id })
-      }
-    }
-    for (const node of index.nodes.values()) {
-      if (!canSee(node.treeId) || (tag && !node.tags.includes(tag))) continue
-      const rank = committed ? rankTitle(node.name) : -1
-      if (rank >= 0) {
-        // A tree and its root share one title. Root-only matches still open the node.
-        if (!tag && index.items.get(node.treeId)?.rootId === node.id) continue
-        ranked[rank].push({ type: 'node', id: node.id })
-      } else if (!committed || node.description.toLocaleLowerCase().includes(committed)
-        || node.tags.some(value => value.toLocaleLowerCase().includes(committed))) {
-        ranked[3].push({ type: 'node', id: node.id })
-      }
-    }
-    return ranked.flat()
-  }, [index, selectedFolder, view.tree, scope, committed, tag])
+  useEffect(() => { setLimit(50) }, [committed, tag, scope, mastery])
+  const searching = Boolean(committed || tag || mastery !== 'all')
+  const matches = useMemo(() => searching
+    ? searchContent(scopeContents(index, scope, location), committed, tag, mastery) : [],
+  [index, scope, location, committed, tag, mastery, searching])
   const rows = useMemo(() => matches.slice(0, limit).map(target => {
     if (target.type !== 'node') {
       const item = index.items.get(target.id)!
@@ -290,16 +264,24 @@ export function SearchPanel({ index, view, go }: { index: Index; view: View; go(
       {query && <button type="button" className="icon" onClick={() => setQuery('')} title="清除关键词" aria-label="清除关键词"><X /></button>}
     </label>
     <div className="form-row">
-      <label>范围 <select value={scope} onChange={event => setScope(event.target.value)}>
+      <label>范围 <select value={scope} onChange={event => setScope(event.target.value as SearchScope)}>
         <option value="workspace">工作区</option><option value="folder">当前文件夹</option>
-        <option value="tree" disabled={!view.tree}>当前知识树</option>
+        <option value="tree" disabled={!location.tree}>当前知识树</option>
+        {location.node && <option value="branch">选中节点子树</option>}
       </select></label>
       <label>标签 <select value={tag} onChange={event => setTag(event.target.value)}>
         <option value="">全部标签</option>
         {[...index.labels.keys()].sort((a, b) => a.localeCompare(b, 'zh-CN')).map(label => <option key={label}>{label}</option>)}
       </select></label>
+      <label>掌握程度 <select value={mastery === 'all' ? 'all' : masteryLevel(mastery).key} onChange={event => {
+        const level = masteryLevels.find(level => level.key === event.target.value)
+        setMastery(level ? level.value : 'all')
+      }}>
+        <option value="all">全部等级</option>
+        {masteryLevels.map(level => <option key={level.key} value={level.key}>{level.value ? level.mark + ' · ' : ''}{level.label}</option>)}
+      </select></label>
     </div>
-    <div className="search-summary"><span className="results-count" aria-live="polite">{committed || tag ? matches.length + ' 条结果' : '输入关键词或选择标签'}</span>
+    <div className="search-summary"><span className="results-count" aria-live="polite">{searching ? matches.length + ' 条结果' : '输入关键词或选择筛选条件'}</span>
       {!!matches.length && <small><kbd>↑</kbd><kbd>↓</kbd> 选择　<kbd>Enter</kbd> 打开</small>}</div>
     <div className="results-list" ref={list}>
       {rows.map(({ target, name, path, snippet }, row) => <button key={target.type + target.id} type="button"
@@ -316,7 +298,7 @@ export function SearchPanel({ index, view, go }: { index: Index; view: View; go(
         <small>{path || '工作区根目录'}</small>
         {snippet && <small className="result-snippet"><MathText text={snippet} /></small>}
       </button>)}
-      {(committed || tag) && !matches.length && <p className="muted">当前范围内没有匹配项。可以清除关键词或标签后再搜索。</p>}
+      {searching && !matches.length && <p className="muted">当前范围内没有匹配项。可以调整关键词或筛选条件。</p>}
     </div>
     {matches.length > limit && <button type="button" className="button" onClick={() => setLimit(limit + 50)}>显示后续结果</button>}
   </div>
@@ -329,14 +311,13 @@ export function folderCounts(index: Index, id: Parent) {
     nodes: trees.reduce((count, tree) => count + Math.max(0, (index.byTree.get(tree.id)?.length ?? 0) - 1), 0) }
 }
 
-export function FolderPage({ index, id, name, colors, pick, create }: {
-  index: Index; id: Parent; name: string; colors: MasteryColors; pick(id: Id): void; create(kind: Kind): void
+export function FolderPage({ index, id, name, colors, pick, create, find }: {
+  index: Index; id: Parent; name: string; colors: MasteryColors; pick(id: Id): void; create(kind: Kind): void; find(preset: SearchPreset): void
 }) {
   const rows = index.directory.get(id) ?? []
   const counts = useMemo(() => folderCounts(index, id), [index, id])
-  const mastery = useMemo(() => id
-    ? countMastery(descendants(index.directory, id).flatMap(item => index.byTree.get(item.id) ?? []))
-    : countMastery(index.nodes.values()), [index, id])
+  const scope = id ? 'folder' : 'workspace'
+  const mastery = useMemo(() => countMastery(scopeContents(index, scope, { folder: id, tree: null }).nodes), [index, id, scope])
   return <section className="folder-page">
     <div className="folder-intro">
       <div className="section-mark"><Folder size={24} /></div>
@@ -347,7 +328,7 @@ export function FolderPage({ index, id, name, colors, pick, create }: {
     </div>
     <details className="folder-mastery">
       <summary>掌握程度分布</summary>
-      <MasteryDistribution counts={mastery} colors={colors} />
+      <MasteryDistribution counts={mastery} colors={colors} find={mastery => find({ scope, mastery })} />
     </details>
     {rows.length ? <div className="folder-rows">
       {rows.map(item => <button className="folder-row" key={item.id} onClick={() => pick(item.id)}>
@@ -361,16 +342,11 @@ export function FolderPage({ index, id, name, colors, pick, create }: {
   </section>
 }
 
-export function Overview({ index, go, colors, tree, node }: {
-  index: Index; go(id: Parent): void; colors: MasteryColors; tree: Parent; node?: Id
+export function Overview({ index, go, colors, location, find }: {
+  index: Index; go(id: Parent): void; colors: MasteryColors; location: SearchLocation; find(preset: SearchPreset): void
 }) {
-  const [scope, setScope] = useState('workspace')
-  const mastery = useMemo(() => {
-    if (scope === 'tree' && tree) return countMastery(index.byTree.get(tree) ?? [])
-    const branch = scope === 'branch' && node ? index.nodes.get(node) : undefined
-    if (branch) return countMastery([branch, ...descendants(index.children, branch.id)])
-    return countMastery(index.nodes.values())
-  }, [index, node, scope, tree])
+  const [scope, setScope] = useState<SearchScope>('workspace')
+  const mastery = useMemo(() => countMastery(scopeContents(index, scope, location).nodes), [index, scope, location])
   const counts = folderCounts(index, null)
   const top = index.directory.get(null) ?? []
   const unfiled = top.filter(item => item.kind === 'tree')
@@ -383,13 +359,14 @@ export function Overview({ index, go, colors, tree, node }: {
       <div key={label}><strong>{count}</strong><span>{label}</span></div>)}</div>
     <div className="mastery-heading">
       <h3>掌握程度分布</h3>
-      <select aria-label="掌握程度统计范围" value={scope} onChange={event => setScope(event.target.value)}>
+      <select aria-label="掌握程度统计范围" value={scope} onChange={event => setScope(event.target.value as SearchScope)}>
         <option value="workspace">整个工作区</option>
-        {tree && <option value="tree">当前知识树</option>}
-        {node && <option value="branch">选中节点子树</option>}
+        {location.folder && <option value="folder">当前文件夹</option>}
+        {location.tree && <option value="tree">当前知识树</option>}
+        {location.node && <option value="branch">选中节点子树</option>}
       </select>
     </div>
-    <MasteryDistribution counts={mastery} colors={colors} />
+    <MasteryDistribution counts={mastery} colors={colors} find={mastery => find({ scope, mastery })} />
     <h3>领域分布</h3>
     {groups.map(group => <button className="stat-row" type="button" key={group.id ?? 'unfiled'} onClick={() => go(group.id)}>
       <span>{group.name}</span><meter min={0} max={Math.max(1, counts.nodes)} value={group.count} /><strong>{group.count}</strong>

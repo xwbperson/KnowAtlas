@@ -4,6 +4,8 @@ import { PhysicalPosition, PhysicalSize } from '@tauri-apps/api/dpi'
 import { Archive, ArrowDownToLine, ArrowUpFromLine, BarChart3, Check, ChevronDown, ChevronRight, CircleAlert, Copy, Ellipsis,
   Folder, FolderOpen, GitFork, LocateFixed, PanelLeft, PanelRight, Plus, Redo2, Search, Settings2, Trash2, Undo2, X } from 'lucide-react'
 import { Canvas, type CanvasActions } from './Canvas'
+import { PasteOutline, TreeOutline } from './Outlines'
+import { appendOutline, markdownOutline } from './outline'
 import { useController } from './controller'
 import { BackupList, ImportPanel, Modal, NameInput, PopupMenu, Startup, ThemePanel, type MenuEntry } from './dialogs'
 import { exportExchange, importContent, parseExchange, prepareImport, type Exchange } from './exchange'
@@ -15,11 +17,13 @@ import { addItem, addNode, copyInto, descendants, directoryPath, editMastery, in
 import { Directory, FolderPage, Inspector, Overview, SearchPanel } from './panels'
 import { api, branchCollapse, collapseAt, initialTree, message, record, type Backup, type History, type Session, type TreeView } from './store'
 import { contentPatch, diffContent } from './changes'
+import type { SearchLocation, SearchPreset } from './search'
 
 const emptyIndex = indexContent({ items: [], nodes: [] })
 const unfiltered: readonly Mastery[] = []
 const textField = (form: FormData, key = 'name') => String(form.get(key) ?? '')
 const nextPaint = () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+const submitDialog = () => document.querySelector<HTMLFormElement>('dialog[open] form')?.requestSubmit()
 
 export default function App() {
   const ctl = useController()
@@ -184,6 +188,30 @@ export default function App() {
     }, { whenBusy: 'edit' })
   }
 
+  function pasteOutline(parent: Id) {
+    void ctl.run(async () => {
+      const index = getIndex()
+      const node = index.nodes.get(parent)
+      if (!node) throw new Error('目标节点已不存在')
+      await ctl.ask({ title: '粘贴缩进大纲', confirm: '添加节点',
+        body: <PasteOutline parent={node.name} names={index.childNames.get(parent)} />,
+        apply: async form => {
+          const text = textField(form, 'outline')
+          let added: ReturnType<typeof appendOutline> | undefined
+          await ctl.command((data, fresh) => {
+            added = appendOutline(data, fresh, parent, text)
+            return true
+          }, async patch => {
+            if (patch.nodes.length >= 1000) await ctl.createBackup(current(), 'protected')
+          })
+          if (added) {
+            showNode(added.first, 'center')
+            ctl.notify('已添加 ' + added.count + ' 个节点，可一次撤销')
+          }
+        } })
+    })
+  }
+
   function changeMastery(id: Id, value: Mastery) {
     void ctl.run(async () => {
       const save = async () => { await ctl.command((_data, fresh) => editMastery(fresh, id, value)) }
@@ -300,7 +328,7 @@ export default function App() {
     })
   }
 
-  function exportJson(kind: Exchange['kind'], id: Parent = null) {
+  function exportFile(kind: Exchange['kind'] | 'markdown', id: Parent = null) {
     void ctl.run(async () => {
       await ctl.flushView()
       const value = current()
@@ -309,20 +337,23 @@ export default function App() {
         : kind === 'theme' ? value.theme.name : value.identity.name
       const suggested = [...label.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')].slice(0, 96).join('').replace(/[. ]+$/u, '')
       const reserved = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(suggested)
-      const data = exportExchange(kind, actual, value.identity.name, id, value.theme)
-      const path = await api.pick('export', (reserved ? 'KnowAtlas-' + suggested : suggested || 'KnowAtlas') + '.json')
+      const markdown = kind === 'markdown'
+      const format = markdown ? 'markdown' : 'json'
+      const labelFormat = markdown ? 'Markdown' : 'JSON'
+      const data = kind === 'markdown' ? markdownOutline(actual, id!) : exportExchange(kind, actual, value.identity.name, id, value.theme)
+      const path = await api.pick(markdown ? 'markdown' : 'export', (reserved ? 'KnowAtlas-' + suggested : suggested || 'KnowAtlas') + (markdown ? '.md' : '.json'))
       if (!path) return
       try {
-        await api.write(value, path, data, false)
+        await api.write(value, path, data, false, format)
       } catch (error) {
         // The host's no-clobber write is authoritative even after the native picker returns.
         const exists = /already exists|file exists|os error (80|183)|文件已存在|无法创建已存在/i.test(String(error))
         if (!exists) throw error
-        const result = await ctl.ask({ title: '覆盖现有 JSON 文件？', confirm: '覆盖', body: <p className="break-path">{path}</p> })
+        const result = await ctl.ask({ title: '覆盖现有 ' + labelFormat + ' 文件？', confirm: '覆盖', body: <p className="break-path">{path}</p> })
         if (result !== 'confirm') return
-        await api.write(value, path, data, true)
+        await api.write(value, path, data, true, format)
       }
-      ctl.notify('JSON 已导出')
+      ctl.notify(labelFormat + ' 已导出')
     }, { indicator: true })
   }
 
@@ -371,7 +402,7 @@ export default function App() {
               return added.length > 0
             }, async patch => {
               if ((exchange.kind === 'workspace' && value.content.items.length) || patch.items.length + patch.nodes.length >= 1000) {
-                await api.backups(value, 'protected')
+                await ctl.createBackup(value, 'protected')
               }
             })
           }
@@ -418,7 +449,7 @@ export default function App() {
         if (choice === 'third') break
         error = await ctl.flushView()
       }
-      await api.backups(current(), 'manual')
+      await ctl.createBackup(current(), 'manual')
       ctl.notify(error ? '手动备份已完成，使用了此前保存的浏览状态' : '手动备份已完成')
     }, { indicator: true })
   }
@@ -431,8 +462,15 @@ export default function App() {
       if (external) source = await api.pick('directory')
       else {
         const entries = await api.backups<Backup[]>(value, 'list')
-        const selected = await ctl.ask({ title: '查看工作区备份', body: <BackupList backups={entries} />,
-          confirm: entries.some(entry => entry.valid) ? '使用所选备份' : undefined, cancel: '关闭',
+        const hasBackup = entries.some(entry => entry.valid)
+        const selected = await ctl.ask({ title: '查看工作区备份', body: <BackupList backups={entries} revision={value.revision} />,
+          confirm: hasBackup ? '使用所选备份' : undefined, cancel: '关闭',
+          secondary: hasBackup ? { label: '另存所选备份', apply: async form => {
+            const directory = await api.pick('backupDirectory')
+            if (!directory) return
+            const path = await api.copyBackup(value, textField(form, 'backup'), directory)
+            return '副本已校验，保存位置为 ' + path
+          } } : undefined,
           apply: form => { source = textField(form, 'backup') } })
         if (selected !== 'confirm') return
       }
@@ -478,36 +516,36 @@ export default function App() {
     })
   }
 
-  function search() {
-    void ctl.run(async () => {
-      let target: Target | undefined
-      const active = current()
-      // A result click submits the native modal form, keeping the same focus lifecycle as Escape.
-      await ctl.ask({ title: '搜索知识', cancel: '关闭',
-        body: <SearchPanel view={active.view} index={getIndex(active)} go={value => {
-          target = value
-          document.querySelector<HTMLFormElement>('dialog[open] form')?.requestSubmit()
-        }} /> })
-      if (!target) return
-      if (target.type === 'node') showNode(target.id, 'center')
-      else showDirectory(target.id)
-    })
+  function searchLocation(value: Session, index: Index): SearchLocation {
+    const { folder, tree, trees } = value.view
+    const node = tree && !unselected ? trees[tree]?.selected ?? index.items.get(tree)?.rootId : undefined
+    return { folder, tree, node: node ?? undefined }
   }
+
+  async function searchDialog(preset?: SearchPreset) {
+    let target: Target | undefined
+    const value = current()
+    const index = getIndex(value)
+    await ctl.ask({ title: '搜索知识', cancel: '关闭',
+      body: <SearchPanel index={index} location={searchLocation(value, index)} preset={preset}
+        go={hit => { target = hit; submitDialog() }} /> })
+    if (target?.type === 'node') showNode(target.id, 'center')
+    else if (target) showDirectory(target.id)
+  }
+
+  function search(preset?: SearchPreset) { void ctl.run(() => searchDialog(preset)) }
 
   function overview() {
     void ctl.run(async () => {
       let selected: Parent | undefined
+      let filter: SearchPreset | undefined
       const value = current()
       const latest = getIndex(value)
-      const currentTree = value.view.tree
-      const currentNode = currentTree && !unselected
-        ? value.view.trees[currentTree]?.selected ?? latest.items.get(currentTree)?.rootId ?? undefined : undefined
       await ctl.ask({ title: '知识概览', cancel: '关闭', body: <Overview index={latest} colors={value.theme.mastery.colors}
-        tree={currentTree} node={currentNode} go={id => {
-        selected = id
-        document.querySelector<HTMLFormElement>('dialog[open] form')?.requestSubmit()
-      }} /> })
-      if (selected !== undefined) showDirectory(selected)
+        location={searchLocation(value, latest)} find={preset => { filter = preset; submitDialog() }}
+        go={id => { selected = id; submitDialog() }} /> })
+      if (filter) await searchDialog(filter)
+      else if (selected !== undefined) showDirectory(selected)
     })
   }
 
@@ -529,8 +567,8 @@ export default function App() {
       { text: '关闭工作区', run: leave, icon: <X /> },
       null,
       { text: '导入 JSON', run: () => importJson(), icon: <ArrowDownToLine /> },
-      { text: '导出整个知识库', run: () => exportJson('workspace'), icon: <ArrowUpFromLine /> },
-      { text: '导出主题', run: () => exportJson('theme') },
+      { text: '导出整个知识库', run: () => exportFile('workspace'), icon: <ArrowUpFromLine /> },
+      { text: '导出主题', run: () => exportFile('theme') },
       null,
       { text: '立即备份', run: manualBackup, icon: <Archive /> },
       { text: '查看和恢复备份', run: () => restore() },
@@ -557,7 +595,8 @@ export default function App() {
       null,
       { text: '导入 JSON', run: () => importJson(destination, null), icon: <ArrowDownToLine /> },
       ...(target ? [
-        { text: '导出 JSON', run: () => exportJson(item!.kind, target.id), icon: <ArrowUpFromLine /> },
+        { text: '导出 JSON', run: () => exportFile(item!.kind, target.id), icon: <ArrowUpFromLine /> },
+        ...(item?.rootId ? [{ text: '导出 Markdown 大纲', run: () => exportFile('markdown', item.rootId) }] : []),
         { text: '删除', run: () => deleteTarget(target), shortcut: 'Delete', icon: <Trash2 />, danger: true },
       ] : []),
     ], below)
@@ -571,6 +610,7 @@ export default function App() {
     const settings = selectedTree
     const entries: MenuEntry[] = hit && target ? [
       { text: '添加子节点', run: () => createNode(hit.id), shortcut: 'Tab', icon: <Plus /> },
+      { text: '粘贴缩进大纲', run: () => pasteOutline(hit.id) },
       ...(hit.parentId ? [{ text: '添加同级节点', run: () => createNode(hit.id, true), shortcut: 'Enter' }] : []),
       { text: '重命名', run: () => renameTarget(target), shortcut: 'F2' },
       { text: '掌握程度', children: masteryLevels.map(level => ({
@@ -591,13 +631,16 @@ export default function App() {
       { text: '粘贴为子树', run: () => paste(hit.id, 'node'), shortcut: 'Ctrl+V', disabled: clip?.target.type !== 'node' },
       { text: '定位节点', run: () => void ctl.run(() => showNode(hit.id, 'center')), icon: <LocateFixed /> },
       { text: hit.parentId ? '导出子树' : '导出知识树',
-        run: () => exportJson(hit.parentId ? 'subtree' : 'tree', hit.parentId ? hit.id : clipboardTree!.id), icon: <ArrowUpFromLine /> },
+        run: () => exportFile(hit.parentId ? 'subtree' : 'tree', hit.parentId ? hit.id : clipboardTree!.id), icon: <ArrowUpFromLine /> },
+      { text: '导出 Markdown 大纲', run: () => exportFile('markdown', hit.id) },
       ...(hit.parentId ? [{ text: '删除子树', run: () => deleteTarget(target), shortcut: 'Delete', danger: true, icon: <Trash2 /> }] : []),
     ] : [
       { text: '定位根节点', run: () => { if (root) canvas.current?.center(root) }, icon: <LocateFixed /> },
       { text: '适应画布', run: () => document.querySelector<HTMLButtonElement>('[aria-label="适应画布"]')?.click() },
       { text: '缩放复位', run: () => canvas.current?.reset(), shortcut: 'Ctrl+0' },
       { text: '展开到指定层级…', run: expandDepth },
+      { text: browser?.showOutline && !browser.hideLeft ? '收起当前树大纲' : '打开当前树大纲',
+        run: () => ctl.view(view => ({ ...view, hideLeft: false, showOutline: view.hideLeft || !view.showOutline })) },
       { text: '粘贴为根节点的子树', run: () => paste(root ?? null, 'node'), disabled: clip?.target.type !== 'node' },
     ]
     if (hit) {
@@ -658,6 +701,7 @@ export default function App() {
       }
     }
     else if (event.ctrlKey && (lower === 'z' || lower === 'y')) action = () => changeHistory(lower === 'y' || event.shiftKey ? 'redo' : 'undo')
+    else if (targetFocus === 'outline') return
     else if (event.ctrlKey && (lower === 'c' || lower === 'x') && selected) action = () => copy(selected, lower === 'c' ? 'copy' : 'cut')
     else if (event.ctrlKey && lower === 'v') action = () => paste(canvasFocus ? node?.id ?? tree?.rootId ?? null : folder, canvasFocus ? 'node' : 'directory')
     else if (event.ctrlKey && key === '0' && tree) action = () => canvas.current?.reset()
@@ -718,6 +762,10 @@ export default function App() {
 
   const saveText = { saved: '已保存', pending: '待保存', saving: '保存中', failed: '保存失败' }[ctl.save.kind]
   const treeCount = tree ? Math.max(0, (index.byTree.get(tree.id)?.length ?? 0) - 1) : 0
+  const latest = ctl.latestBackup
+  const backupStatus = latest ? '最近备份 ' + new Date(latest.createdAt).toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' · ' + (latest.revision === session?.revision ? '内容已备份' : '此后有内容变更')
+    : latest === null ? '尚无可用备份' : '查看备份'
   const breadcrumbs = directoryPath(index, tree ? tree.id : folder)
   return <div className={'app ' + (session?.settings.appearance === 'dark' ? 'dark' : '')}>
     {session && browser ? <>
@@ -727,7 +775,7 @@ export default function App() {
         <button className="workspace-switch" onClick={workspaceMenu} title={session.identity.name} aria-haspopup="menu">
           <FolderOpen size={16} /><span>{session.identity.name}</span><ChevronDown size={14} /></button>
         <div className="spacer" />
-        <button className="search-trigger" onClick={search} title="搜索 (Ctrl+F)"><Search size={16} /><span>搜索知识</span><kbd>Ctrl F</kbd></button>
+        <button className="search-trigger" onClick={() => search()} title="搜索 (Ctrl+F)"><Search size={16} /><span>搜索知识</span><kbd>Ctrl F</kbd></button>
         <button className="top-button" onClick={overview} title="知识概览"><BarChart3 size={17} /><span>概览</span></button>
         <button className="top-button" onClick={settings} title="设置"><Settings2 size={17} /><span>设置</span></button>
       </header>
@@ -739,6 +787,9 @@ export default function App() {
           </header>
           <Directory index={index} view={browser} pick={pickDirectory} toggle={toggleFolder} context={directoryMenu}
             move={(item, parent, after) => moveDirect({ type: item.kind, id: item.id }, parent, after)} />
+          {tree?.rootId && <TreeOutline key={tree.id} index={index} root={tree.rootId} selected={unselected ? null : node?.id ?? null}
+            shown={browser.showOutline} toggle={() => ctl.view(view => ({ ...view, showOutline: !view.showOutline }))}
+            locate={id => void ctl.run(() => showNode(id, 'center'), { whenBusy: 'navigate' })} />}
           <div className="pane-bottom"><span>工作区</span><button className="icon" title="工作区菜单" aria-label="工作区菜单" onClick={workspaceMenu}><Ellipsis /></button></div>
           <div className="pane-resize right-edge" onPointerDown={event => sidebarResize(event, 'left')} />
         </aside>}
@@ -769,7 +820,7 @@ export default function App() {
               drop={(id, parent, after) => moveDirect({ type: 'node', id }, parent, after)} note={ctl.notify} />
             {!treeCount && <div className="root-hint"><button className="text-button" onClick={() => createNode(tree.rootId!)}><Plus size={15} /> 添加首个子节点</button><kbd>Tab</kbd></div>}
           </div> : <FolderPage index={index} id={folder} name={folder ? index.items.get(folder)?.name ?? session.identity.name : session.identity.name}
-            colors={session.theme.mastery.colors} pick={pickDirectory} create={kind => createItem(kind)} />}
+            colors={session.theme.mastery.colors} pick={pickDirectory} create={kind => createItem(kind)} find={search} />}
         </main>
         {!browser.hideRight && <aside className="right-pane" style={{ width: browser.right }}>
           <div className="pane-resize left-edge" onPointerDown={event => sidebarResize(event, 'right')} />
@@ -788,7 +839,9 @@ export default function App() {
           <span className="status-error" title={ctl.save.error}>{ctl.save.error}</span>
         </>}
         {ctl.viewNotice && <span className="status-error" title={ctl.viewNotice}>{ctl.viewNotice}</span>}
-        {ctl.backupNotice && <span className="backup-indicator" title={ctl.backupNotice}><Archive size={13} />{ctl.backupNotice}</span>}
+        <button className="text-button backup-summary" onClick={() => restore()} title={backupStatus}
+          aria-label={'查看工作区备份，' + backupStatus}><Archive size={13} /><span>{backupStatus}</span></button>
+        {ctl.backupNotice && <span className="backup-indicator" title={ctl.backupNotice}>{ctl.backupNotice}</span>}
         <div className="spacer" />
         {tree && <span>{treeCount} 个知识节点</span>}
       </footer>

@@ -1233,6 +1233,198 @@ def check_persistence(page, base):
     print("Per-tree state, closed directory migration and independent restore without the original path passed", flush=True)
 
 
+def check_scoped_mastery_search(page, base):
+    folder = base / "review"
+    folder.mkdir()
+    source = base / "review.json"
+
+    def tree(root):
+        return {"type": "tree", "value": {"root": root}}
+
+    course = {"type": "folder", "value": {"name": "课程", "items": [
+        tree({"name": "矩阵专题", "mastery": 2, "children": [
+            {"name": "矩阵", "mastery": 2, "children": [
+                {"name": "消元法", "description": "高斯消元", "tags": ["核心"], "mastery": 2},
+                {"name": "例题"}]}]}),
+        tree({"name": "数值分析", "children": [{"name": "迭代法", "mastery": 2}]})]}}
+    write_json(source, packet("workspace", {"name": "等级检索", "items": [
+        course, tree({"name": "课外", "children": [{"name": "另一种方法", "mastery": 2}]})]}))
+    prepare_picks(page, source, folder)
+    page.get_by_role("button", name="从 JSON 创建工作区").click()
+    heading_dialog(page, "从 JSON 创建工作区").get_by_role("button", name="选择目录并导入").click()
+    page.locator(".folder-mastery summary").click()
+    page.get_by_role("button", name="查找L2 基本理解的节点").click()
+    search = heading_dialog(page, "搜索知识")
+    scope = search.get_by_label("范围")
+    level = search.get_by_label("掌握程度")
+    results = search.locator(".result")
+    expect(scope).to_have_value("folder")
+    expect(level).to_have_value("l2")
+    expect(results).to_have_count(3)
+    assert set(results.locator(".result-name").all_text_contents()) == {"矩阵", "消元法", "迭代法"}
+    scope.select_option("workspace")
+    expect(results).to_have_count(4)
+    search.get_by_label("标签").select_option("核心")
+    field = search.get_by_role("textbox", name="搜索关键词")
+    field.fill("高斯")
+    expect(results.locator(".result-snippet")).to_have_text("高斯消元")
+    field.press("Enter")
+    expect(node(page, "消元法")).to_be_focused()
+    page.locator('.node-button[title="矩阵"]').click()
+    page.get_by_role("button", name="概览", exact=True).click()
+    overview = heading_dialog(page, "知识概览")
+    overview.get_by_label("掌握程度统计范围").select_option("branch")
+    overview.get_by_role("button", name="查找未评估的节点").click()
+    expect(search).to_be_visible()
+    expect(scope).to_have_value("branch")
+    expect(level).to_have_value("unassessed")
+    expect(results.locator(".result-name")).to_have_text(["例题"])
+    scope.select_option("tree")
+    level.select_option("l2")
+    expect(results).to_have_count(2)
+    scope.select_option("workspace")
+    results.filter(has_text="另一种方法").click()
+    expect(node(page, "另一种方法")).to_be_focused()
+    print("Mastery drill-down, combined filters, root exclusion and cross-tree location passed", flush=True)
+
+
+def check_outline_workflow(page, base):
+    folder = base / "outlines"
+    seed(page, folder)
+    toggle = page.get_by_role("button", name="当前树大纲", exact=True)
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    page.get_by_role("button", name="折叠 分支", exact=True).click()
+    toggle.click()
+    outline = page.get_by_role("tree", name="大纲节点")
+    leaf = outline.get_by_role("treeitem", name="后代", exact=True)
+    leaf.click()
+    expect(node(page, "后代")).to_be_focused()
+    expect(leaf).to_have_attribute("aria-selected", "true")
+    outline.focus()
+    outline.press("Delete")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    outline.press("End")
+    outline.press("Enter")
+    expect(node(page, "同级")).to_be_focused()
+    outline.get_by_role("button", name="折叠大纲分支 分支", exact=True).click()
+    expect(leaf).to_have_count(0)
+    expect(node(page, "后代")).to_be_visible()
+    node(page, "分支").click()
+    node(page, "后代").click()
+    expect(leaf).to_have_attribute("aria-selected", "true")
+
+    parent = node(page, "分支")
+    parent.click()
+    parent.press("Alt+3")
+    expect(page.locator(".mastery-picker summary")).to_contain_text("L3")
+    page.get_by_role("button", name="编辑", exact=True).click()
+    desc = "行内 $\\alpha_n$ 和独立公式\n$$\nf(x) = x^2\n$$"
+    page.get_by_role("textbox", name="说明").fill(desc)
+    page.get_by_role("button", name="预览", exact=True).click()
+    wait_saved(page)
+    before = content(folder)[1]
+    parent.click(button="right")
+    page.get_by_role("menuitem", name="粘贴缩进大纲", exact=True).click()
+    paste = heading_dialog(page, "粘贴缩进大纲")
+    field = paste.get_by_role("textbox")
+    field.fill("新节点\n后代")
+    expect(paste.get_by_role("alert")).to_contain_text("第 2 行")
+    paste.get_by_role("button", name="添加节点").click()
+    expect(paste).to_be_visible()
+    assert content(folder)[1] == before
+    field.fill("- 积分 $I$\n  - 定理\n    - 例题\n  - 练习\n- 复习")
+    expect(paste.locator(".paste-preview li")).to_have_count(5)
+    page.evaluate("window.kaTest.fail='大纲保存失败'")
+    paste.get_by_role("button", name="添加节点").click()
+    expect(paste.get_by_role("alert")).to_contain_text("大纲保存失败")
+    assert content(folder)[1] == before
+    page.evaluate("window.kaTest.fail=''")
+    paste.get_by_role("button", name="添加节点").click()
+    expect(paste).not_to_be_visible()
+    inserted = content(folder)[1]
+    assert inserted["例题"]["parentId"] == inserted["定理"]["id"]
+    assert inserted["练习"]["parentId"] == inserted["积分 $I$"]["id"]
+    assert inserted["复习"]["parentId"] == before["分支"]["id"]
+    assert all(inserted[name]["mastery"] is None for name in inserted.keys() - before.keys())
+    undo(page)
+    wait_saved(page)
+    assert content(folder)[1] == before
+    redo_button(page).click()
+    wait_saved(page)
+    assert content(folder)[1] == inserted
+    page.get_by_role("button", name="折叠 分支", exact=True).click()
+    expect(node(page, "例题")).to_have_count(0)
+
+    output = base / "分支.md"
+    prepare_picks(page, output)
+    parent.click(button="right")
+    page.get_by_role("menuitem", name="导出 Markdown 大纲", exact=True).click()
+    expect(page.locator(".toast")).to_contain_text("Markdown 已导出")
+    md = output.read_text(encoding="utf-8")
+    assert md.startswith("# 分支\n") and "L3 · 独立运用" in md and "标签：保留标签" in md
+    assert "$\\alpha_n$" in md and "> $$\n> f(x) = x^2\n> $$" in md
+    assert "- 积分 $I$\n" in md and "\n    - 例题\n" in md and "同级" not in md
+    prepare_picks(page, output)
+    page.locator('.directory-entry[title="母树"]').click(button="right")
+    page.get_by_role("menuitem", name="导出 Markdown 大纲", exact=True).click()
+    heading_dialog(page, "覆盖现有 Markdown 文件？").get_by_role("button", name="取消", exact=True).click()
+    assert output.read_text(encoding="utf-8") == md
+    prepare_picks(page, output)
+    page.locator('.directory-entry[title="母树"]').click(button="right")
+    page.get_by_role("menuitem", name="导出 Markdown 大纲", exact=True).click()
+    heading_dialog(page, "覆盖现有 Markdown 文件？").get_by_role("button", name="覆盖", exact=True).click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(page.locator(".operation-indicator")).not_to_be_visible()
+    whole = output.read_text(encoding="utf-8")
+    assert whole.startswith("# 母树\n") and "- 同级\n" in whole and "第二棵树" not in whole, whole
+    menu(page, "关闭工作区")
+    prepare_picks(page, folder)
+    page.get_by_role("button", name="打开工作区", exact=True).click()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    expect(outline.get_by_role("treeitem", name="例题")).to_be_visible()
+    print("Outline navigation, paste preview and rollback, one-step undo, and Markdown exports passed", flush=True)
+
+
+def check_backup_copy(page, base):
+    folder = base / "original"
+    seed(page, folder)
+    expect(page.locator(".backup-indicator")).to_contain_text("自动备份已完成", timeout=16000)
+    menu(page, "立即备份")
+    expect(page.locator(".toast")).to_contain_text("手动备份已完成")
+    manifests = folder / "backups" / "manual"
+    original, = manifests.glob("*/manifest.json")
+    original_bytes = original.read_bytes()
+    old_content = content(folder)
+    node(page, "分支").click()
+    node(page, "分支").press("Alt+3")
+    expect(page.locator(".backup-summary")).to_contain_text("此后有内容变更")
+    menu(page, "立即备份")
+    expect(page.locator(".backup-summary")).to_contain_text("内容已备份")
+    disk = base / "external"
+    disk.mkdir()
+    menu(page, "查看和恢复备份")
+    backups = heading_dialog(page, "查看工作区备份")
+    expect(backups.locator(".backup-summary-detail")).to_contain_text("当前内容已备份")
+    backups.locator(f'input[name=backup][value$="{original.parent.name}"]').check()
+    prepare_picks(page, disk)
+    backups.get_by_role("button", name="另存所选备份").click()
+    expect(backups.get_by_role("status")).to_contain_text("副本已校验")
+    copy, = disk.iterdir()
+    assert copy.joinpath("manifest.json").read_bytes() == original_bytes == original.read_bytes()
+    for name in json.loads(original_bytes)["files"]:
+        assert copy.joinpath(name).read_bytes() == original.parent.joinpath(name).read_bytes()
+    backups.get_by_role("button", name="关闭", exact=True).last.click()
+    menu(page, "关闭工作区")
+    restore = base / "independent"
+    restore.mkdir()
+    prepare_picks(page, copy, restore)
+    page.get_by_role("button", name="从完整备份恢复到新目录").click()
+    heading_dialog(page, "从备份恢复到新目录").get_by_role("button", name="恢复并打开").click()
+    expect(node(page, "母树")).to_be_visible()
+    assert content(restore) == old_content and content(folder) != old_content
+    print("Backup revision status, verified copy of an older selection and independent restore passed", flush=True)
+
+
 CASES = {
     "native": check_native, "edits": check_edits, "exchange": check_exchange,
     "display": check_display, "persistence": check_persistence, "navigation": check_navigation, "mastery": check_mastery,
@@ -1240,6 +1432,8 @@ CASES = {
     "hierarchy": check_hierarchy, "breadcrumb-formula": check_breadcrumb_formula,
     "followup-edits": check_followup_edits, "preferences-and-backup": check_preferences_and_backup,
     "ranked-search-and-fallback": check_ranked_search_and_fallback,
+    "scoped-mastery-search": check_scoped_mastery_search, "outline-workflow": check_outline_workflow,
+    "backup-copy": check_backup_copy,
 }
 
 

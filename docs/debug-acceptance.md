@@ -22,6 +22,14 @@ python tests/debug_performance.py
 python tests/debug_performance.py --mastery-filter
 ```
 
+五项新增功能可以单独复测。
+
+```powershell
+python tests/debug_regression.py --case scoped-mastery-search --case outline-workflow --case backup-copy
+```
+
+这三组用例覆盖统计口径与搜索范围一致、跨树定位、大纲与画布选择同步、批量粘贴失败后的回滚及整批撤销重做、全树与子树的 Markdown 导出，以及另存早期快照后从启动页恢复。
+
 下面两条命令生成可手动导入的新工作区 JSON。目标文件已存在时，生成器会停止。两个数字均包含知识树根节点。
 
 ```powershell

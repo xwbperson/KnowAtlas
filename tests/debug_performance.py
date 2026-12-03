@@ -191,6 +191,21 @@ def run(playwright, exe, base, mastery_filter):
             menu(page, "立即备份")
             expect(page.locator(".toast")).to_contain_text("手动备份已完成")
         result["backup"] = report([timed(backup)], 301, 1)
+
+        outline = page.get_by_role("tree", name="大纲节点")
+        cursor = outline.locator(".outline-row.cursor")
+        def browse_outline():
+            page.get_by_role("button", name="当前树大纲", exact=True).click()
+            outline.press("End")
+            expect(cursor).to_be_in_viewport()
+            title = cursor.get_attribute("title")
+            assert title.startswith("条目 "), title
+            outline.press("Enter")
+            expect(page.locator(".map-frame .node-button.selected")).to_have_attribute("title", title)
+        outline_time = timed(browse_outline)
+        rendered_rows = outline.get_by_role("treeitem").count()
+        assert rendered_rows < 100
+        result["outline2000"] = {"ms": outline_time, "renderedRows": rendered_rows}
         assert not requests and not errors, (requests, errors)
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
     limits = {"open": 3000, "search": 1000, "expand500": 1500, "expand2000": 4000}

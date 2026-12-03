@@ -2,9 +2,9 @@ import { addItem, addNode, nameOf, type Content, type Id, type Index, type Item,
 import { isMastery, type Mastery } from './mastery'
 import { fields, groups, light, type Rule, type Theme } from './theme'
 
-const SIZE_LIMIT = 32 * 1024 * 1024
+export const MAX_IMPORT_BYTES = 32 * 1024 * 1024
 const DEPTH_LIMIT = 256
-const ENTITY_LIMIT = 100_000
+export const MAX_IMPORT_ENTITIES = 100_000
 
 type ObjectValue = Record<string, unknown>
 type PackageNode = { name: string; description: string; tags: string[]; mastery: Mastery; children: PackageNode[] }
@@ -31,7 +31,7 @@ function field(path: string, name: string) {
 /** Parse once while retaining duplicate-key detection and limiting all container depths. */
 export function strictJson(source: string): unknown {
   const text = source.replace(/^\uFEFF/, '')
-  if (new TextEncoder().encode(text).byteLength > SIZE_LIMIT) failure('', '文件超出 32 MiB')
+  if (new TextEncoder().encode(text).byteLength > MAX_IMPORT_BYTES) failure('', '文件超出 32 MiB')
   let cursor = 0
   const whitespace = /[\x20\t\r\n]*/y
   const token = /"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y
@@ -186,7 +186,7 @@ export function parseExchange(text: string): Exchange {
   const unknown: string[] = []
   const tags = new Set<string>()
   let count = 0
-  const addEntity = (path: string) => { if (++count > ENTITY_LIMIT) failure(path, '超出 100,000 个内容实体') }
+  const addEntity = (path: string) => { if (++count > MAX_IMPORT_ENTITIES) failure(path, '超出 100,000 个内容实体') }
   const header = object(strictJson(text), '', ['format', 'formatVersion', 'kind', 'exportedAt', 'payload'], unknown)
   if (required(header, 'format', '') !== 'KnowAtlas') failure('format', '必须是 KnowAtlas')
   if (required(header, 'formatVersion', '') !== 1) failure('formatVersion', '仅支持数值版本 1')

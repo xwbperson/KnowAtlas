@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { ArrowDownToLine, ArrowUpRight, Check, ChevronRight, FolderOpen, GitFork, Plus, X } from 'lucide-react'
 import { Canvas } from './Canvas'
 import type { CloseDialog, Dialog } from './controller'
@@ -12,30 +12,44 @@ import { dark, fields, groups, light, type Rule, type Theme } from './theme'
 export function Modal({ spec, resolve }: { spec: Dialog; resolve: CloseDialog }) {
   const element = useRef<HTMLDialogElement>(null)
   const [error, setError] = useState('')
+  const [feedback, setFeedback] = useState('')
   const [working, setWorking] = useState(false)
+  const pending = useRef(false)
   useLayoutEffect(() => { element.current?.showModal() }, [])
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (working) return
+  async function submit(form: HTMLFormElement, secondary = false) {
+    if (pending.current) return
+    pending.current = true
     setError('')
+    setFeedback('')
     setWorking(true)
     try {
-      await spec.apply?.(new FormData(event.currentTarget))
-      resolve('confirm')
+      const data = new FormData(form)
+      if (secondary && spec.secondary) {
+        const feedback = await spec.secondary.apply(data)
+        if (feedback) setFeedback(feedback)
+      } else {
+        await spec.apply?.(data)
+        resolve('confirm')
+      }
     } catch (error) {
       setError(message(error))
+    } finally {
+      pending.current = false
       setWorking(false)
     }
   }
   return <dialog ref={element} className="modal" aria-labelledby="modal-title"
     onCancel={event => { event.preventDefault(); if (!working) resolve('cancel') }}>
-    <form onSubmit={submit}>
+    <form onSubmit={event => { event.preventDefault(); void submit(event.currentTarget) }}>
       <header className="modal-header"><h2 id="modal-title">{spec.title}</h2>
         <button type="button" className="icon" disabled={working} aria-label="关闭" onClick={() => resolve('cancel')}><X /></button>
       </header>
-      <div className="modal-body">{spec.body}{error && <p className="inline-error" role="alert">{error}</p>}</div>
+      <div className="modal-body">{spec.body}{error && <p className="inline-error" role="alert">{error}</p>}
+        {feedback && <p className="backup-copy-result break-path" role="status">{feedback}</p>}</div>
       <footer className="modal-footer">
         {spec.third && <button type="button" className="button text-danger" disabled={working} onClick={() => resolve('third')}>{spec.third}</button>}
+        {spec.secondary && <button type="button" className="button" disabled={working}
+          onClick={event => { if (event.currentTarget.form) void submit(event.currentTarget.form, true) }}>{spec.secondary.label}</button>}
         <span className="spacer" />
         <button type="button" className="button" disabled={working} onClick={() => resolve('cancel')}>{spec.cancel ?? '取消'}</button>
         {spec.confirm && <button type="submit" className={'button ' + (spec.danger ? 'danger' : 'primary')} disabled={working}>
@@ -300,11 +314,14 @@ export function ThemePanel({ theme, settings, unknown = [], previewOnly = false,
   </div>
 }
 
-export function BackupList({ backups }: { backups: Backup[] }) {
+export function BackupList({ backups, revision }: { backups: Backup[]; revision: string }) {
   const kinds = { auto: '自动备份', manual: '手动备份', protected: '操作前备份' }
+  const latest = backups.find(backup => backup.valid)
   return <div className="backup-list">
-    {backups.length ? backups.map((backup, index) => <label key={backup.path} className="backup-row" title={backup.path}>
-      <input name="backup" type="radio" value={backup.path} disabled={!backup.valid} defaultChecked={index === backups.findIndex(b => b.valid)} />
+    {latest?.createdAt && <p className="backup-summary-detail">最近备份于 {new Date(latest.createdAt).toLocaleString('zh-CN')} ·
+      {latest.revision === revision ? ' 当前内容已备份' : ' 此后有内容变更'}</p>}
+    {backups.length ? backups.map(backup => <label key={backup.path} className="backup-row" title={backup.path}>
+      <input name="backup" type="radio" value={backup.path} disabled={!backup.valid} defaultChecked={backup === latest} />
       <span><strong>{kinds[backup.kind]}</strong><small>{backup.createdAt ? new Date(backup.createdAt).toLocaleString('zh-CN') : backup.path}</small></span>
       <small>{backup.valid ? '数据版本 ' + backup.dataVersion : backup.error ?? '身份不符'}</small>
     </label>) : <p className="muted">此工作区还没有备份。</p>}

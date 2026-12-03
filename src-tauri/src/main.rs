@@ -40,10 +40,16 @@ async fn pick(
             .map(|workspace| workspace.root.clone());
         let mut dialog = rfd::FileDialog::new().set_parent(&window);
         if let Some(root) = root {
-            dialog = dialog.set_directory(root);
+            let start = if kind == "backupDirectory" {
+                root.parent().unwrap_or(&root)
+            } else {
+                &root
+            };
+            dialog = dialog.set_directory(start);
         }
         let path = match kind.as_str() {
             "directory" => dialog.set_title("选择 KnowAtlas 目录").pick_folder(),
+            "backupDirectory" => dialog.set_title("选择备份副本的存放目录").pick_folder(),
             "import" => dialog
                 .set_title("导入 KnowAtlas JSON")
                 .add_filter("KnowAtlas JSON", &["json"])
@@ -52,6 +58,11 @@ async fn pick(
                 .set_title("导出 KnowAtlas JSON")
                 .add_filter("KnowAtlas JSON", &["json"])
                 .set_file_name(suggested.unwrap_or_else(|| "KnowAtlas.json".into()))
+                .save_file(),
+            "markdown" => dialog
+                .set_title("导出 Markdown 大纲")
+                .add_filter("Markdown", &["md"])
+                .set_file_name(suggested.unwrap_or_else(|| "KnowAtlas.md".into()))
                 .save_file(),
             _ => return Err(err("无效的选择器")),
         };
@@ -164,6 +175,19 @@ async fn backups(
 }
 
 #[tauri::command]
+async fn copy_backup(
+    app: tauri::AppHandle,
+    token: String,
+    source: PathBuf,
+    directory: PathBuf,
+) -> Reply<PathBuf> {
+    with_workspace(app, token, move |workspace| {
+        workspace.copy_backup(source, directory)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn check_backup(source: PathBuf) -> Reply<serde_json::Value> {
     blocking(move || workspace::check_backup(source)).await
 }
@@ -191,9 +215,15 @@ async fn write_exchange(
     path: PathBuf,
     data: String,
     overwrite: bool,
+    format: Option<workspace::ExportFormat>,
 ) -> Reply<()> {
     with_workspace(app, token, move |workspace| {
-        workspace.export(&path, data.as_bytes(), overwrite)
+        workspace.export(
+            &path,
+            data.as_bytes(),
+            overwrite,
+            format.unwrap_or_default(),
+        )
     })
     .await
 }
@@ -207,6 +237,7 @@ fn main() {
             save_content,
             save_preferences,
             backups,
+            copy_backup,
             check_backup,
             read_exchange,
             write_exchange
